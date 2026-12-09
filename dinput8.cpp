@@ -1,6 +1,7 @@
 // Tekken 7 seamless online rematch (dinput8.dll proxy) + ImGui overlay (F7).
 // Build: build.bat (release) / build.bat research (adds full game trace, match-loop and UE probes to the log).
-// Pinned to TekkenGame-Win64-Shipping.exe TimeDateStamp 0x63eb1c19; every patch site is byte-verified first.
+// No exe version pin: every game address comes from a unique byte signature (see CONTRIBUTING.md); a feature whose
+// signatures don't match this exe stays off and the game behaves normally. Settings: rematch_mod.ini.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
@@ -109,9 +110,26 @@ static volatile bool g_rematchAccepted, g_sessionIdle;
 static const char* volatile g_status = "Idle";
 static volatile DWORD g_acceptTick, g_lastRematchMs;
 
+// Opponent's room member id: NetInterCS logs it at every battle start, one of these on each side (test run 1:
+// both sides logged both, consistently):
+//   0x14038108e "SendBattleStartSyncResponsePacket  my_member_id[me]  sync_packet.nRoomMemberId[opp] ..."
+//   0x1403811a3 "member_id[opp]  sync_packet.nRoomMemberId[me]"   (sync sent to the opponent)
+// Its SteamID comes from the game's own FromSM2MemberId (see OpponentSteamId). The IDConMap log is not usable:
+// only the room owner prints it.
+static volatile LONG g_oppMember = -1;
+
 // Replacement for the game's stripped debug printf (shipping build: save args + ret). 852 call sites on many
 // threads with format/argument pairs that never ran in retail; release builds format only the three we need.
 static void GameTrace(const char* fmt, ...) {
+    if (!strcmp(fmt, "SendBattleStartSyncResponsePacket  my_member_id[%d]  sync_packet.nRoomMemberId[%d] sync[%d]\n")) {
+        va_list a; va_start(a, fmt);
+        va_arg(a, int); g_oppMember = va_arg(a, int);
+        va_end(a);
+    } else if (!strcmp(fmt, "member_id[%d]  sync_packet.nRoomMemberId[%d]\n")) {
+        va_list a; va_start(a, fmt);
+        g_oppMember = va_arg(a, int);
+        va_end(a);
+    }
     bool revenge = !strncmp(fmt, "CBattleManagerConsole::playermatch_revenge : rematch [", 54);
     bool battleStat = !strncmp(fmt, "NetInterCS::ChangenBattleStat : ", 32);
     bool readyFight = !strncmp(fmt, "Called Ready-Fight.", 19);
@@ -156,6 +174,30 @@ static uint8_t* FindPattern(uint8_t* base, size_t size, const uint8_t* pattern, 
     return NULL;
 }
 
+// .text of the game exe (set in PatchThread). Signature lookup: NULL unless the pattern matches exactly once.
+static uint8_t* g_text;
+static size_t g_textSize;
+static uint8_t* FindUnique(const uint8_t* pattern, const char* mask) {
+    uint8_t* p = g_text ? FindPattern(g_text, g_textSize, pattern, mask) : NULL;
+    if (!p) return NULL;
+    size_t rest = g_textSize - (size_t)(p + 1 - g_text);
+    return FindPattern(p + 1, rest, pattern, mask) ? NULL : p;
+}
+
+// IDA-style signature ("48 8B 0D ? ? ? ? E8"), unique in .text, else NULL. Generate with tools/siggen.py.
+static uint8_t* Sig(const char* ida) {
+    uint8_t pat[256]; char mask[257]; size_t n = 0;
+    for (const char* s = ida; *s;) {
+        if (n == sizeof pat) return NULL;  // too long: fail, never match a truncated pattern
+        if (*s == ' ') { ++s; continue; }
+        if (*s == '?') { pat[n] = 0; mask[n++] = '?'; ++s; continue; }
+        pat[n] = (uint8_t)strtoul(s, (char**)&s, 16); mask[n++] = 'x';
+    }
+    mask[n] = 0;
+    return FindUnique(pat, mask);
+}
+static uint8_t* Rel32(uint8_t* disp) { return disp + 4 + *(int32_t*)disp; }  // rel32 / RIP disp ending the insn
+
 // rel32 calls need a target within +-2GB, so stubs live in an executable page next to the exe.
 // The page is RX (never RWX-allocated, an AV shellcode heuristic); stubs are written through WriteCode.
 static uint8_t* g_slots;
@@ -181,15 +223,77 @@ static uint8_t* NearJump(void* target) {
     return NearAlloc(s, sizeof s);
 }
 
-// Redirect `call rel32` at rva to hook; returns the original callee or NULL if the site doesn't match.
-static void* PatchCall(uint32_t rva, uint32_t expectRva, void* hook) {
-    uint8_t* site = g_base + rva;
-    if (site[0] != 0xE8 || site + 5 + *(int32_t*)(site + 1) != g_base + expectRva) return NULL;
+// Redirect `call rel32` at site to hook; returns the original callee or NULL if site isn't a call.
+static void* PatchCall(uint8_t* site, void* hook) {
+    if (!site || site[0] != 0xE8) return NULL;
+    uint8_t* orig = Rel32(site + 1);
     uint8_t* slot = NearJump(hook);
     if (!slot) return NULL;
     int32_t rel = (int32_t)(slot - (site + 5));
     WriteCode(site + 1, &rel, 4);
-    return g_base + expectRva;
+    return orig;
+}
+
+// ---------- mod-to-mod link: private Steam P2P channel to the opponent ----------
+// T7's battle link is Steam P2P through the classic SteamNetworking() accessor (steam_api64.dll export). Steam
+// hands a packet only to a ReadP2PPacket call on its exact channel, so this channel never reaches the game.
+// Like Tekken 8's RequestRematchProtocol: after a mutual accept both mods announce themselves over the live
+// connection; the in-place path runs only when the opponent's mod answers (else the game's normal rematch).
+static const int PEER_CHANNEL = 0x7352;            // "Rs": unused by the game (it reads its own channels only)
+static const uint32_t PEER_MAGIC = 0x52533754;     // "T7SR"
+static const uint8_t PEER_VERSION = 2;             // bump when the in-place sequence changes; mismatch = fallback
+enum : uint8_t { PEER_HELLO = 1, PEER_GO = 2 };
+struct PeerMsg { uint32_t magic; uint8_t version, type; uint16_t pad; };
+
+// Transport, swappable for the smoke test. send/recv return false when nothing was sent/read.
+struct PeerLink {
+    bool (*send)(uint64_t to, const PeerMsg&);
+    bool (*recv)(PeerMsg*, uint64_t* from);
+    void (*waitFrame)(uint64_t ctx);  // one game frame (battle coroutine yield)
+};
+
+// ISteamNetworking vtable (stable since 001): 0 SendP2PPacket(CSteamID, data, size, EP2PSend, channel),
+// 2 ReadP2PPacket(dest, size, *msgSize, *CSteamID, channel). CSteamID is a plain 64-bit value in a register.
+static void* SteamNet() {
+    static void* (*acc)();
+    if (!acc) {
+        HMODULE s = GetModuleHandleA("steam_api64.dll");
+        acc = s ? (void* (*)())GetProcAddress(s, "SteamNetworking") : NULL;
+    }
+    return acc ? acc() : NULL;
+}
+static bool SteamSend(uint64_t to, const PeerMsg& m) {
+    void* n = SteamNet();
+    typedef bool (*Send_t)(void*, uint64_t, const void*, uint32_t, int, int);
+    return n && (*(Send_t**)n)[0](n, to, &m, sizeof m, 2 /*k_EP2PSendReliable*/, PEER_CHANNEL);
+}
+static bool SteamRecv(PeerMsg* m, uint64_t* from) {
+    void* n = SteamNet();
+    typedef bool (*Read_t)(void*, void*, uint32_t, uint32_t*, uint64_t*, int);
+    uint32_t got = 0;
+    return n && (*(Read_t**)n)[2](n, m, sizeof *m, &got, from, PEER_CHANNEL) && got == sizeof *m;
+}
+static void GameWaitFrame(uint64_t ctx);  // defined after the game anchors are resolved
+static PeerLink g_steamLink = {SteamSend, SteamRecv, GameWaitFrame};
+
+static void PeerDrain(const PeerLink& l) { PeerMsg m; uint64_t f; while (l.recv(&m, &f)) {} }  // drop stale messages
+
+// Both sides run this after a mutual accept. Resends HELLO every 20 frames (and once more on receipt, so a
+// peer that started late still gets one) until the opponent's HELLO arrives or `frames` pass.
+static bool PeerHandshake(const PeerLink& l, uint64_t ctx, uint64_t opponent, int frames) {
+    const PeerMsg hello = {PEER_MAGIC, PEER_VERSION, PEER_HELLO, 0};
+    for (int f = 0; f < frames; ++f) {
+        if (f % 20 == 0) l.send(opponent, hello);
+        PeerMsg m; uint64_t from;
+        while (l.recv(&m, &from))
+            if (from == opponent && m.magic == PEER_MAGIC && m.type == PEER_HELLO) {
+                if (m.version != PEER_VERSION) { Log("PEER: opponent mod version %u, ours %u", m.version, PEER_VERSION); return false; }
+                l.send(opponent, hello);
+                return true;
+            }
+        l.waitFrame(ctx);
+    }
+    return false;
 }
 
 // ---------- native probe: CBattleManagerConsole match loop ----------
@@ -197,20 +301,21 @@ static void* PatchCall(uint32_t rva, uint32_t expectRva, void* hook) {
 // post-match handlers return non-zero to replay in place. end type 7 = playermatch_revenge (online).
 // Everything but play_match returns bool in al; the upper bits of rax are garbage.
 typedef uint64_t (*Fn4)(uint64_t, uint64_t, uint64_t, uint64_t);
-struct Site { uint32_t rva, target; const char* name; Fn4 orig; };
+// Call sites (signature starts at the E8); callees in comments are this build's, for reference only.
+struct Site { const char* sig; const char* name; Fn4 orig; uint8_t* at; };
 static Site g_sites[] = {
-    {0x3f8353, 0x3f4870, "match_loop", NULL},
-    {0x3f49e1, 0x3f4c40, "play_match(end_type)", NULL},
-    {0x3f4ae1, 0x3f8510, "end1_handler", NULL},
-    {0x3f4af1, 0x3f3210, "end2_handler", NULL},
-    {0x3f4b04, 0x3fb4b0, "end3_handler", NULL},
-    {0x3f4b17, 0x3fb4b0, "end4_handler", NULL},
-    {0x3f4b27, 0x3fa310, "end5_handler", NULL},
-    {0x3f4b37, 0x3fb1e0, "end6_handler", NULL},
-    {0x3f4b47, 0x3f9d80, "end7_playermatch_revenge", NULL},
-    {0x3f4b57, 0x3fac40, "end8_handler", NULL},
+    {"E8 ? ? ? ? 84 C0 0F 85 ? ? ? ? 48 8B D5", "match_loop"},                             // 0x3f8353 -> 0x3f4870
+    {"E8 ? ? ? ? 80 BB 97 00 00 00 00 8B E8", "play_match(end_type)"},                     // 0x3f49e1 -> 0x3f4c40
+    {"E8 ? ? ? ? 0F B6 F0 EB 79 48 8B D7", "end1_handler"},                                // 0x3f4ae1 -> 0x3f8510
+    {"E8 ? ? ? ? 0F B6 F0 EB 69 45 33 C0", "end2_handler"},                                // 0x3f4af1 -> 0x3f3210
+    {"E8 ? ? ? ? 0F B6 F0 EB 56 41 B0 01", "end3_handler"},                                // 0x3f4b04 -> 0x3fb4b0
+    {"E8 ? ? ? ? 0F B6 F0 EB 43 48 8B D7", "end4_handler"},                                // 0x3f4b17 -> 0x3fb4b0
+    {"E8 ? ? ? ? 0F B6 F0 EB 33 48 8B D7", "end5_handler"},                                // 0x3f4b27 -> 0x3fa310 (retry handler)
+    {"E8 ? ? ? ? 0F B6 F0 EB 23 48 8B D7", "end6_handler"},                                // 0x3f4b37 -> 0x3fb1e0
+    {"E8 ? ? ? ? 0F B6 F0 EB 13 48 8B D7", "end7_playermatch_revenge"},                    // 0x3f4b47 -> 0x3f9d80
+    {"E8 ? ? ? ? 0F B6 F0 EB 03 40 32 F6 80 BB 97 00 00 00 00", "end8_handler"},           // 0x3f4b57 -> 0x3fac40
 };
-static const int SITE_PLAY_MATCH = 1, SITE_REVENGE = 8;
+static const int SITE_PLAY_MATCH = 1, SITE_RETRY = 6, SITE_REVENGE = 8;
 
 // Experiment v3 (both players need it): on a mutually accepted online rematch, replay in place in the
 // game's own per-match order instead of term() + reload. Off unless rematch_inplace.on sits next to the exe.
@@ -222,39 +327,58 @@ static const int SITE_PLAY_MATCH = 1, SITE_REVENGE = 8;
 // The step-3 thunk rebuilds 0x3fa310's frame (same pushes, sub rsp 0x30, rbx at [rsp+0x78]) and sets the
 // only registers that path reads: r13 = [0x34ce030], r14 = this, r15 = ctx; +0xac = 0 keeps it off the
 // character-select branch (the only rsi reader).
-static const uint32_t RVA_RETRY_HANDLER = 0x3fa310, RVA_RETRY_RESET = 0x3fa627, RVA_RETRY_GLOBAL = 0x34ce030;
-static const uint32_t RVA_NETWORK_SETUP = 0x3f8c60, RVA_WAIT_FRAMES = 0x5463d0;
 // Message box (one dialog slot at +0x58). NetSeqSession closes it at 0x391b98 right before starting the next
 // battle; the in-place replay never reaches that, so "Connecting..." stays up. We do the same close.
-static const uint32_t RVA_MSGBOX = 0x34d5218, RVA_MSGBOX_CLOSE = 0x38cfa0, RVA_NETSEQ_CLOSE_SITE = 0x391b98;
-static const int SESSION_WAIT_FRAMES = 60 * 30;  // ponytail: fixed 30 s timeout, tune if handshakes run longer
-static const char* const INPLACE_FILE = "rematch_inplace.on";  // persisted toggle (overlay creates/deletes it)
+static const int SESSION_WAIT_FRAMES = 60 * 30;  // fixed 30 s timeout; raise it if handshakes ever run longer
+// Settings next to the exe (current directory = exe dir, like the log). Written in full on first launch.
+static const char* const INI = ".\\rematch_mod.ini";
+static void IniWrite(const char* sec, const char* key, int v) {
+    char b[12]; sprintf(b, "%d", v);
+    WritePrivateProfileStringA(sec, key, b, INI);
+}
+static int IniRead(const char* sec, const char* key, int def) {
+    int v = GetPrivateProfileIntA(sec, key, -1, INI);
+    if (v == -1) { v = def; IniWrite(sec, key, v); }  // missing: add it with the default so it's visible
+    return v != 0;
+}
+static void LoadConfig(bool* seamless, bool* overlay) {
+    // one-time migration from the old marker files (rematch_inplace.on / rematch_overlay.off)
+    bool oldOn = GetFileAttributesA("rematch_inplace.on") != INVALID_FILE_ATTRIBUTES;
+    bool oldOff = GetFileAttributesA("rematch_overlay.off") != INVALID_FILE_ATTRIBUTES;
+    if (GetFileAttributesA(INI) == INVALID_FILE_ATTRIBUTES && (oldOn || oldOff)) {
+        IniWrite("Rematch", "Seamless", oldOn);
+        IniWrite("Overlay", "Enabled", !oldOff);
+    }
+    DeleteFileA("rematch_inplace.on");
+    DeleteFileA("rematch_overlay.off");
+    *seamless = IniRead("Rematch", "Seamless", 1);  // safe default: the in-place path needs the opponent's mod too
+    *overlay = IniRead("Overlay", "Enabled", 1);
+}
 static bool g_inplaceReady;          // all anchors verified, thunk built
 static volatile bool g_inplace;      // user toggle (overlay / file)
 static Fn4 g_retryReset, g_networkSetup, g_waitFrames, g_msgboxClose;
+static uint8_t** g_msgbox;
 
 static bool BuildRetryThunk() {
     const uint8_t prologue[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30,
                                 0x4C, 0x8B, 0x2D};  // + mov r13, [rip+x] (r13 load at 0x3fa324)
-    const uint8_t entry[] = {0x49, 0x8B, 0xCD, 0xE8};  // mov rcx, r13; call 0x2616f0
     const uint8_t tail[] = {0xB0, 0x01, 0xEB, 0x02, 0x32, 0xC0, 0x48, 0x8B, 0x5C, 0x24, 0x78, 0x48, 0x83, 0xC4, 0x30,
                             0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0xC3};
-    const uint8_t nsHead[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57,
-                              0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xB0, 0x01, 0, 0};
-    const uint8_t waitHead[] = {0x48, 0x8B, 0x49, 0x28, 0x89, 0x51, 0x18, 0x48, 0x83, 0xC1, 0x08, 0xE9};  // ctx->[+28h].count = n; yield
-    uint8_t* h = g_base + RVA_RETRY_HANDLER;
-    if (memcmp(h, prologue, sizeof prologue) || h + 0x1b + *(int32_t*)(h + 0x17) != g_base + RVA_RETRY_GLOBAL ||
-        memcmp(g_base + RVA_RETRY_RESET, entry, sizeof entry) || memcmp(g_base + 0x3fac1e, tail, sizeof tail) ||
-        memcmp(g_base + RVA_NETWORK_SETUP, nsHead, sizeof nsHead) || memcmp(g_base + RVA_WAIT_FRAMES, waitHead, sizeof waitHead))
+    // retry handler = end5's callee (0x3fa310); reset entry 0x3fa627 and shared tail 0x3fac1e lie inside it
+    uint8_t* h = (uint8_t*)g_sites[SITE_RETRY].orig;
+    uint8_t* reset = Sig("49 8B CD E8 ? ? ? ? B9 01 00 00 00");
+    uint8_t* t = Sig("B0 01 EB 02 32 C0 48 8B 5C 24 78 48 83 C4 30");
+    uint8_t* ns = Sig("48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 48 81 EC B0 01 00 00 48 8B 05 ? ? ? ?");
+    uint8_t* wait = Sig("48 8B 49 28 89 51 18 48 83 C1 08 E9");  // ctx->[+28h].count = n; yield
+    uint8_t* cs = Sig("48 8B 0D ? ? ? ? E8 ? ? ? ? 4C 8B 64 24 38");  // NetSeqSession: mov rcx, [msgbox]; call close
+    if (!h || !reset || !t || !ns || !wait || !cs || memcmp(h, prologue, sizeof prologue) ||
+        memcmp(t, tail, sizeof tail) || !(h < reset && reset < t && t < h + 0x1000))
         return false;
-    // anchor: NetSeqSession's own close = `mov rcx, [rip -> msgbox]; call close`
-    uint8_t* cs = g_base + RVA_NETSEQ_CLOSE_SITE;
-    if (cs[0] != 0x48 || cs[1] != 0x8B || cs[2] != 0x0D || cs + 7 + *(int32_t*)(cs + 3) != g_base + RVA_MSGBOX ||
-        cs[7] != 0xE8 || cs + 12 + *(int32_t*)(cs + 8) != g_base + RVA_MSGBOX_CLOSE)
-        return false;
-    g_networkSetup = (Fn4)(g_base + RVA_NETWORK_SETUP);
-    g_waitFrames = (Fn4)(g_base + RVA_WAIT_FRAMES);
-    g_msgboxClose = (Fn4)(g_base + RVA_MSGBOX_CLOSE);
+    uint8_t* glob = Rel32(h + 0x17);  // r13 global (0x34ce030)
+    g_networkSetup = (Fn4)ns;
+    g_waitFrames = (Fn4)wait;
+    g_msgbox = (uint8_t**)Rel32(cs + 3);
+    g_msgboxClose = (Fn4)Rel32(cs + 8);
 
     uint8_t code[] = {
         0x48, 0x89, 0x5C, 0x24, 0x10,                                // mov [rsp+10h], rbx
@@ -270,23 +394,147 @@ static bool BuildRetryThunk() {
         0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,                          // mov rax, reset entry
         0xFF, 0xE0,                                                  // jmp rax (returns to our caller, al = 1)
     };
-    uint8_t* glob = g_base + RVA_RETRY_GLOBAL;
-    uint8_t* reset = g_base + RVA_RETRY_RESET;
     memcpy(code + 28, &glob, 8);
     memcpy(code + 59, &reset, 8);
-    uint8_t* t = NearAlloc(code, sizeof code);
-    if (!t) return false;
-    g_retryReset = (Fn4)t;
+    uint8_t* thunk = NearAlloc(code, sizeof code);
+    if (!thunk) return false;
+    g_retryReset = (Fn4)thunk;
     return true;
+}
+
+static void GameWaitFrame(uint64_t ctx) { g_waitFrames(ctx, 1, 0, 0); }
+
+// Room member id -> SteamID: TkSteamClient::FromSM2MemberId 0x3537a0(client, CSteamID* out, uint16 member), the
+// lookup doSend 0x35eff0 uses for every battle packet (own lock; unknown member -> 0). Anchor = doSend's
+// `mov rcx, [rip -> client]; lea rdx, [rsp+58h]; mov [rsp+40h], rbx; call lookup; mov edx, [rsp+5Ch];
+// mov ecx, edx; mov rbx, [rsp+58h]; shr ecx, 14h` (signature; resolved once).
+typedef void (*MemberLookup_t)(void* client, uint64_t* out, uint64_t member);
+static MemberLookup_t g_memberLookup;
+static void** g_memberClient;
+static bool ResolveMemberLookup() {
+    if (g_memberLookup) return true;
+    const uint8_t sig[] = {0x48, 0x8B, 0x0D, 0, 0, 0, 0, 0x48, 0x8D, 0x54, 0x24, 0x58, 0x48, 0x89, 0x5C, 0x24, 0x40,
+                           0xE8, 0, 0, 0, 0, 0x8B, 0x54, 0x24, 0x5C, 0x8B, 0xCA, 0x48, 0x8B, 0x5C, 0x24, 0x58, 0xC1, 0xE9, 0x14};
+    uint8_t* s = FindUnique(sig, "xxx????xxxxxxxxxxx????xxxxxxxxxxxxxx");
+    if (!s) return false;
+    g_memberClient = (void**)(s + 7 + *(int32_t*)(s + 3));
+    g_memberLookup = (MemberLookup_t)(s + 0x16 + *(int32_t*)(s + 0x12));
+    return true;
+}
+static uint64_t OpponentSteamId() {
+    void* client = ResolveMemberLookup() ? *g_memberClient : NULL;
+    LONG opp = g_oppMember;
+    if (!client || opp <= 0 || opp > 0xFFFF) return 0;
+    uint64_t id = 0;
+    g_memberLookup(client, &id, (uint16_t)opp);
+    return id;
+}
+static const int PEER_WAIT_FRAMES = 60 * 10;  // like T8's requester: give up 10 s after accept -> normal rematch
+
+// Fast battle start. SUBSTAT_SESSION_REMATCH_CHECK_BATTLE_START (substate 0x34, handler 0x373430, every frame on the
+// game thread) normally waits 180 frames, publishes "accepted" (7) through Steam lobby member data, and the session
+// owner, once both lobby states read 7, sets session state 6 and publishes it through lobby room data; each side
+// picks HOST/GUEST when it sees 6. That is ~7 s of lobby relay. After the P2P handshake proved both accepted:
+//   both sides: no 180-frame delay, both members' states = 7 -> the owner's own code sets 6 at once
+//   owner (state became 6): send GO over P2P;  other side: GO -> state 6 -> its own code picks HOST/GUEST
+// Role-free (the owner is whoever the game makes it); without GO the lobby path still completes.
+// NetManager: session record at +0x3a4 (+0x3a5 state, +0x3b8/+0x3b9 the two battlers' states).
+// NetInterCS: +0x18a4 m_bPlayerMatchRematch (enables the 180-frame delay).
+typedef void (*Sub_t)(uint8_t*);
+static Sub_t g_origCheckBattle;
+static uint8_t** g_netMgr;
+static const PeerLink* g_fastLink = &g_steamLink;  // swapped by the smoke test
+static volatile bool g_fastArmed;
+static uint64_t g_fastOpp;
+
+static void HookCheckBattle(uint8_t* self) {
+    uint8_t* nm = *g_netMgr;
+    if (g_fastArmed && nm) {
+        self[0x18a4] = 0;
+        nm[0x3b8] = nm[0x3b9] = 7;
+        PeerMsg m; uint64_t from;
+        while (g_fastLink->recv(&m, &from))
+            if (from == g_fastOpp && m.magic == PEER_MAGIC && m.type == PEER_GO) nm[0x3a5] = 6;
+    }
+    g_origCheckBattle(self);
+    if (g_fastArmed && nm && nm[0x3a5] == 6) {
+        g_fastArmed = false;
+        g_fastLink->send(g_fastOpp, {PEER_MAGIC, PEER_VERSION, PEER_GO, 0});  // the other side may still wait
+        Log("FAST: session state 6 -> battle connect");
+    }
+}
+
+static bool HookCheckBattleStart() {
+    // whole prologue through the two state checks, so the offsets written below are this exe's
+    uint8_t* fn = Sig("48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B 35 ? ? ? ? 48 8B D9 48 8D BE A4 03 00 00 "
+                      "E8 ? ? ? ? 84 C0 74 ? BA 23 00 00 00 48 8B CE E8 ? ? ? ? E9 ? ? ? ? "
+                      "80 BB A4 18 00 00 00 74 ? 8B 43 1C 3D B4 00 00 00 0F 82 ? ? ? ? 75 ? "
+                      "48 8D 8E 00 03 00 00 C6 41 0B 07 E8 ? ? ? ? 48 8B 35 ? ? ? ? "
+                      "80 7F 14 07 48 89 6C 24 30 75 ? 80 7F 15 07");
+    uint8_t* site = Sig("E8 ? ? ? ? E9 ? ? ? ? 48 8B CB E8 ? ? ? ? EB 78");  // dispatcher case 0x34
+    if (!fn || !site || Rel32(site + 1) != fn) return false;
+    g_netMgr = (uint8_t**)Rel32(fn + 18);
+    g_origCheckBattle = (Sub_t)PatchCall(site, (void*)&HookCheckBattle);
+    return g_origCheckBattle != NULL;
+}
+
+// Ping reuse (like Tekken 8, which never re-measures on rematch). network_setup 0x3f8c60 resets the RTT object
+// (0x3a1eb0(rtt, full)) and starts measuring (0x3a2d50(rtt, full)); with full = true the 16-slot sample ring and
+// count (+0x150) are cleared and it waits for 17 fresh ping replies (~5.7 s). full = false is the game's own path
+// for 2 of every 3 matches in its continuous modes: samples and the estimate (+0x154) survive, the wait ends at
+// once, battle init copies +0x154 into m_nFixedRTT and "Adjust game RTT" still takes the higher of both sides.
+// Only during our in-place network_setup, and only with a full sample set.
+typedef void (*RttFn_t)(uint8_t* rtt, uint64_t full);
+static RttFn_t g_origRttReset, g_origRttStart;
+static volatile bool g_reuseRtt;
+static volatile uint32_t g_reusedRttMs = UINT32_MAX;
+static uint64_t RttFull(uint8_t* rtt, uint64_t full) {
+    if (!g_reuseRtt || !(uint8_t)full || *(uint32_t*)(rtt + 0x150) <= 16) return full;
+    g_reusedRttMs = *(uint32_t*)(rtt + 0x154);
+    return 0;
+}
+static void HookRttReset(uint8_t* rtt, uint64_t full) { g_origRttReset(rtt, RttFull(rtt, full)); }
+static void HookRttStart(uint8_t* rtt, uint64_t full) { g_origRttStart(rtt, RttFull(rtt, full)); }
+
+// The one `call target` in [from, from+len), NULL if none or several.
+static uint8_t* FindCallIn(uint8_t* from, size_t len, uint8_t* target) {
+    uint8_t* hit = NULL;
+    for (uint8_t* p = from; p + 5 <= from + len; ++p)
+        if (*p == 0xE8 && Rel32(p + 1) == target) { if (hit) return NULL; hit = p; }
+    return hit;
+}
+
+static bool HookRttReuse() {
+    uint8_t* reset = Sig("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 54 41 56 41 57 48 83 EC 20 45 33 E4 C7 81 40 01 00 00 FF FF FF FF");
+    uint8_t* start = Sig("C6 81 4C 01 00 00 01 84 D2 74 0A C7 81 50 01 00 00 00 00 00 00 C3");  // +0x14c on, +0x150 = 0
+    uint8_t* ns = (uint8_t*)g_networkSetup;
+    uint8_t* cr = reset && ns ? FindCallIn(ns, 0x1200, reset) : NULL;
+    uint8_t* cs = start && ns ? FindCallIn(ns, 0x1200, start) : NULL;
+    if (!cr || !cs) return false;
+    g_origRttReset = (RttFn_t)PatchCall(cr, (void*)&HookRttReset);
+    g_origRttStart = (RttFn_t)PatchCall(cs, (void*)&HookRttStart);
+    return g_origRttReset && g_origRttStart;
 }
 
 template <int N>
 static uint64_t Wrap(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     if (RESEARCH) Log("NATIVE> %s enter", g_sites[N].name);
+    if (N == SITE_REVENGE || N == SITE_PLAY_MATCH) g_fastArmed = false;
     if (N == SITE_REVENGE) g_rematchAccepted = g_sessionIdle = false;
+    if (N == SITE_PLAY_MATCH && g_inplaceReady) PeerDrain(g_steamLink);  // messages from an earlier match are stale
     uint64_t r = g_sites[N].orig(a, b, c, d);
     if (RESEARCH) Log("NATIVE< %s -> %u", g_sites[N].name, N == SITE_PLAY_MATCH ? (uint32_t)r : (uint32_t)(uint8_t)r);
     if (N == SITE_REVENGE && g_inplaceReady && g_inplace && g_rematchAccepted && !(uint8_t)r) {
+        uint64_t opp = OpponentSteamId();
+        g_status = "Checking opponent's mod";
+        if (!opp || !PeerHandshake(g_steamLink, b, opp, PEER_WAIT_FRAMES)) {
+            Log("PEER: no answer from opponent's mod (id %llu) -> normal rematch", (unsigned long long)opp);
+            g_status = "Opponent has no mod: normal rematch";
+            return r;
+        }
+        Log("PEER: opponent's mod answered -> in-place rematch");
+        g_fastOpp = opp;
+        g_fastArmed = g_origCheckBattle != NULL;
         Log("EXPERIMENT: rematch accepted -> waiting for session handshake");
         g_status = "Waiting for session handshake";
         int f = 0;
@@ -298,12 +546,16 @@ static uint64_t Wrap(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
         }
         Log("EXPERIMENT: session idle after %d frames -> network_setup", f);
         g_status = "Syncing with opponent";
+        g_reusedRttMs = UINT32_MAX;
+        g_reuseRtt = true;
         g_networkSetup(a, b, 0, 0);
+        g_reuseRtt = false;
+        if (g_reusedRttMs != UINT32_MAX) Log("FAST: ping reused (%u ms estimate), no re-measure", g_reusedRttMs);
         Log("EXPERIMENT: network_setup done -> offline retry reset");
         g_status = "Restarting in place";
         r = g_retryReset(a, b, c, d);
         Log("EXPERIMENT: retry reset -> %u (match loop replays in place)", (uint32_t)(uint8_t)r);
-        uint8_t* mb = *(uint8_t**)(g_base + RVA_MSGBOX);
+        uint8_t* mb = *g_msgbox;
         bool open = mb && *(void**)(mb + 0x58);
         if (open) g_msgboxClose((uint64_t)mb, 0, 0, 0);
         Log("EXPERIMENT: message box %s", open ? "closed (was open)" : "already empty");
@@ -318,9 +570,9 @@ static_assert(sizeof g_wraps / sizeof *g_wraps == sizeof g_sites / sizeof *g_sit
 // Layout from UnrealModLoader EngineInfo + disassembly (UE 4.13 fork):
 //   UObject: Name(FName) +0x18, Outer +0x20. GNames global -> {FNameEntry** chunks[128]; int32 num @+0x400},
 //   16384 entries per chunk; FNameEntry: Index @0 (bit0 = wide), name @+0x10.
-// ponytail: ProcessEvent only sees C++->Blueprint calls (Receive*/On* events), not Blueprint->native calls.
-static const uint32_t RVA_PROCESS_EVENT = 0x936b80, RVA_PE_DIRECT_CALL = 0x12be28f;
-static const uint32_t RVA_GNAMES = 0x368AF60, RVA_GOBJECTS = 0x3693550;
+// Limitation: ProcessEvent only sees C++->Blueprint calls (Receive*/On* events), not Blueprint->native calls.
+static uint8_t* g_gnames;    // 0x368af60: `mov [rip -> GNames], rsi` in the name table init
+static uint8_t* g_gobjects;  // 0x3693550: `lea rcx, [rip -> GObjects]`
 
 typedef void (*ProcessEvent_t)(void*, void*, void*);
 static ProcessEvent_t g_origPE;
@@ -332,7 +584,7 @@ static bool SafeRead(const void* addr, void* out, size_t n) {
 
 static std::string NameOf(int32_t idx) {
     uint8_t* names;
-    if (idx < 0 || !SafeRead(g_base + RVA_GNAMES, &names, 8) || !names) return "?";
+    if (idx < 0 || !SafeRead(g_gnames, &names, 8) || !names) return "?";
     uint8_t* chunk; uint8_t* entry; int32_t flags; char buf[128] = {0};
     if (!SafeRead(names + (idx / 16384) * 8, &chunk, 8) || !chunk) return "?";
     if (!SafeRead(chunk + (idx % 16384) * 8, &entry, 8) || !entry) return "?";
@@ -396,7 +648,7 @@ static std::string* Watched(void* fn) {
 static void HookPE(void* self, void* fn, void* parms) {
     if (!g_namesChecked) {  // first call: GObjects[0] must be the CoreUObject package ("/Script/CoreUObject")
         uint8_t* objs; void* obj0 = NULL;
-        std::string n0 = SafeRead(g_base + RVA_GOBJECTS + 0x10, &objs, 8) && SafeRead(objs, &obj0, 8) ? ObjName(obj0) : "?";
+        std::string n0 = SafeRead(g_gobjects + 0x10, &objs, 8) && SafeRead(objs, &obj0, 8) ? ObjName(obj0) : "?";
         g_namesOk = n0.size() >= 11 && n0.compare(n0.size() - 11, 11, "CoreUObject") == 0;
         g_namesChecked = true;
         Log(g_namesOk ? "[+] UE name table verified (GObjects[0]=%s)" : "[-] UE name table check failed (got '%s'); UE probe off", n0.c_str());
@@ -413,16 +665,22 @@ static void HookPE(void* self, void* fn, void* parms) {
 }
 
 static void InstallUEProbe(PIMAGE_SECTION_HEADER rdata) {
-    const uint8_t peHead[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xF0, 0, 0, 0};
-    if (memcmp(g_base + RVA_PROCESS_EVENT, peHead, sizeof peHead) != 0) { Log("[-] ProcessEvent bytes mismatch; UE probe off"); return; }
-    g_origPE = (ProcessEvent_t)(g_base + RVA_PROCESS_EVENT);
+    uint8_t* pe = Sig("40 55 56 57 41 54 41 55 41 56 41 57 48 81 EC F0 00 00 00");  // 0x936b80
+    uint8_t* gn = Sig("48 89 35 ? ? ? ? 41 83 3F 00 0F 8D ? ? ? ?");
+    uint8_t* go = Sig("48 8D 0D ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? 48 8B D6");
+    // 0x12be28f: the one direct call (others go through the vtable)
+    uint8_t* dc = Sig("E8 ? ? ? ? 48 8B 5C 24 30 48 8B 6C 24 38 48 8B 74 24 40 48 83 C4 20 5F C3 CC CC CC CC CC CC CC 48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18");
+    if (!pe || !gn || !go) { Log("[-] ProcessEvent/GNames/GObjects signature not found; UE probe off"); return; }
+    g_gnames = Rel32(gn + 3);
+    g_gobjects = Rel32(go + 3);
+    g_origPE = (ProcessEvent_t)pe;
 
     void* hook = (void*)&HookPE;
     uint64_t* p = (uint64_t*)(g_base + rdata->VirtualAddress);
     size_t n = rdata->Misc.VirtualSize / 8, patched = 0;
     for (size_t i = 0; i < n; ++i)
         if (p[i] == (uint64_t)g_origPE) { WriteCode(&p[i], &hook, 8); ++patched; }
-    bool direct = PatchCall(RVA_PE_DIRECT_CALL, RVA_PROCESS_EVENT, hook) != NULL;
+    bool direct = dc && Rel32(dc + 1) == pe && PatchCall(dc, hook);
     Log("[+] ProcessEvent hooked: %zu vtable slots, direct call %s", patched, direct ? "ok" : "MISSING");
 }
 #endif
@@ -453,8 +711,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void SetInplace(bool on) {
     g_inplace = on;
-    if (on) { FILE* f = fopen(INPLACE_FILE, "w"); if (f) fclose(f); }
-    else DeleteFileA(INPLACE_FILE);
+    IniWrite("Rematch", "Seamless", on);
     Log("[*] Seamless rematch %s (overlay)", on ? "ON" : "off");
 }
 
@@ -559,10 +816,9 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT
 }
 
 static void InstallOverlay() {
-    uint8_t* site = g_base + 0xb35bdc;
-    const uint8_t expect[] = {0x48, 0x8B, 0x01, 0xFF, 0x50, 0x40};
-    if (memcmp(site, expect, sizeof expect)) {
-        Log("[-] Present call site mismatch (0xb35bdc); overlay off");
+    uint8_t* site = Sig("48 8B 01 FF 50 40 85 C0 79 28");  // 0xb35bdc: mov rax, [rcx]; call [rax+40h] (Present)
+    if (!site) {
+        Log("[-] Present call site signature not found; overlay off");
         return;
     }
     uint8_t* slot = NearJump((void*)&HookPresent);
@@ -574,7 +830,7 @@ static void InstallOverlay() {
     uint8_t patch[6] = {0xE8, 0, 0, 0, 0, 0x90};
     memcpy(patch + 1, &rel, 4);
     WriteCode(site, patch, sizeof patch);
-    Log("[+] Overlay hooked via engine Present call site (0xb35bdc)");
+    Log("[+] Overlay hooked via engine Present call site (+0x%x)", (unsigned)(site - g_base));
 }
 
 // ---------- startup ----------
@@ -589,10 +845,11 @@ static DWORD WINAPI PatchThread(LPVOID) {
     }
     Log("[*] Tekken 7 seamless rematch loaded (%s build, exe stamp 0x%08lx)", RESEARCH ? "research" : "release", nt->FileHeader.TimeDateStamp);
     if (!text || !rdata) { Log("[-] sections not found"); return 0; }
-    if (nt->FileHeader.TimeDateStamp != 0x63eb1c19) { Log("[-] unknown exe build; native/UE probes off"); }
 
     // Game trace: stub bytes occur twice in .text, so resolve it through the unique is_btl_loop call site.
     uint8_t* textBase = g_base + text->VirtualAddress;
+    g_text = textBase;
+    g_textSize = text->Misc.VirtualSize;
     const uint8_t patCall[] = {0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0x84, 0xDB, 0x74, 0x78};
     const uint8_t stubBytes[] = {0x48, 0x89, 0x54, 0x24, 0x10, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0xC3};
     uint8_t* cs = FindPattern(textBase, text->Misc.VirtualSize, patCall, "xxx????x????xxxx");
@@ -607,21 +864,26 @@ static DWORD WINAPI PatchThread(LPVOID) {
         Log("[-] Game trace stub not found");
     }
 
-    if (nt->FileHeader.TimeDateStamp == 0x63eb1c19) {
+    bool seamless, overlay;
+    LoadConfig(&seamless, &overlay);
+    {
         for (size_t i = 0; i < sizeof g_sites / sizeof *g_sites; ++i) {
-            g_sites[i].orig = (Fn4)PatchCall(g_sites[i].rva, g_sites[i].target, (void*)g_wraps[i]);
+            g_sites[i].at = Sig(g_sites[i].sig);
+            g_sites[i].orig = (Fn4)PatchCall(g_sites[i].at, (void*)g_wraps[i]);
             if (!g_sites[i].orig) Log("[-] native site %s mismatch, skipped", g_sites[i].name);
         }
         g_inplaceReady = g_sites[SITE_REVENGE].orig && BuildRetryThunk();
-        g_inplace = g_inplaceReady && GetFileAttributesA(INPLACE_FILE) != INVALID_FILE_ATTRIBUTES;
+        if (g_inplaceReady && !HookCheckBattleStart()) Log("[-] battle-start signature not found; rematch uses the lobby wait");
+        if (g_inplaceReady && !HookRttReuse()) Log("[-] ping signatures not found; rematch re-measures ping");
+        g_inplace = g_inplaceReady && seamless;
         if (!g_inplaceReady) Log("[-] seamless rematch anchors mismatch; feature unavailable");
         Log("[+] Seamless rematch %s", g_inplace ? "ON" : "off");
 #if RESEARCH
         InstallUEProbe(rdata);
 #endif
         g_crashStep = &g_overlayStep;
-        if (GetFileAttributesA("rematch_overlay.off") == INVALID_FILE_ATTRIBUTES) InstallOverlay();
-        else Log("[*] Overlay disabled (rematch_overlay.off); seamless rematch follows rematch_inplace.on");
+        if (overlay) InstallOverlay();
+        else Log("[*] Overlay disabled in rematch_mod.ini; seamless rematch follows its Seamless setting");
     }
     return 0;
 }

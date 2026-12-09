@@ -308,3 +308,51 @@ Remaining risks:
 - After `IDLE`, `NetSeqSession` waits for battle termination before setting up "the next" battle. It may start an extra battle when the in-place one ends.
 - Room battle state stays 14 (rematch selecting).
 - Mode-specific state set before the reset entry in offline (`mode == 6` → `+0x9b`) is still skipped. `+0xa2` (stage reload) is now set by the thunk.
+
+## Tekken 8 reference: how its rematch stays fast
+
+Source: `Polaris-Win64-Shipping.exe` (dumped, image base `0x140000000`, file offset = VA − `0x140000a00` in `.rdata`), decompiled with the `BattlepassReverseEngineer/Polaris_ghidra` project. The project had no references for these strings; a raw RIP-relative operand scan of `.text` found them.
+
+**Transport.** The rematch request travels over the **live battle connection** (Diarkis UDP/P2P relay, `DiarkisMatchingDriver::AsyncMessageReMatched`), not over lobby/room data, and the connection is never torn down between matches.
+
+**Requester: `0x145f7f5b0`** (logs `rematch debug wait start/establish/disconnect/timeout`):
+1. Sets the shared rematch-protocol object (`[0x149b8cb28]+0x30`) to 1 (or 4 for the variant passed in `param_3`) and the net manager state (`FUN_14589db30()+0x200`) to 1.
+2. Frame-waits (`FUN_141763fb0(ctx, 1)`, the same coroutine frame wait as T7's `0x5463d0`) on a result global `0x149b88fe0`, with a timeout of the menu timer + **10.0 s** (`0x146d90c3c`):
+   - `6` = established: rematch. It calls the reinit `0x145bb4150(this+0x116, 1, 1)` and stays in the battle scene. **No reconnect, no handshake, no RTT re-measure.**
+   - `7` = disconnect: decline path.
+   - timeout: state 3, decline path (`0x145bb4150(…, 1, 2)`).
+
+**Watcher: `NetBattleScene::Process_RevengeWatch` `0x145c8c590`:**
+- Waits for the protocol object to settle. On send failure (`RequestRematchProtocol failed!`) it sets net state 7.
+- In state 1/4 it polls for up to **30.0 s** (`0x146d90c50`): the net state going above 1 means the peer answered (`end client wait`); the peer protocol object (`[0x149b8cb38]+0x30`) in 2/3/5 means `opponent client canceled`; otherwise `client timeout` → 7.
+
+**T7 comparison (host log above):** after Accept, T7 waits 8.9 s for lobby room data, 3.2 s for `C2S_REQUEST_CONNECT`, 2.2 s for `BATTLE_START_SYNC`, ~1 s of `network_setup` load and 5.6 s of RTT measurement. T8 does none of these. One request/answer over the open connection, then an in-place reinit.
+
+**What T7 has to work with:**
+- The battle link is Steam P2P (`SendP2PPacket`, `OnP2PSessionRequest accept steamID:%llu`, `doSendResponse SendP2PPacket %llu(%u)->%llu`) and the exe imports `SteamNetworking`. A private P2P channel to the same SteamID carries mod-to-mod messages without touching the game's channels.
+- The opponent SteamID is already printed through the debug printf the mod hooks (`OnP2PSessionRequest accept`, `doSendResponse`), so `GameTrace` can capture it.
+- The in-place reset (v3 thunk) already exists. What is missing is replacing the lobby handshake and the RTT re-measure.
+
+### Plan: T8-style rematch for T7 (both players need the mod)
+1. **Mod handshake.** On mutual accept, send `{magic, version, match#}` on a private P2P channel and wait ≤3 s for the peer's copy. No reply → current v3 path (session handshake), so mixed installs and older versions still work.
+2. **Keep the session out of it.** Neutralise the accept-path calls in `playermatch_revenge` that start the lobby re-handshake (`0x14038cfa0`, `0x14038dde0(…, 0xe)`, `0x1402aad80(1)`): v2 desynced because that flow re-established the battle connection after the replay had started. Needs RE of those three calls.
+3. **Reuse the previous match's RTT/input delay** instead of the 5.6 s measure (`0x3f9ba0`), or run `network_setup` with the RTT stage skipped. Needs RE of where `Adjust game RTT` stores its result.
+4. **Peer sync over the private channel** (both ready → go on the same frame), then the existing retry reset + message-box close.
+5. **Fallbacks:** any timeout, disconnect or version mismatch → normal teardown.
+
+Expected: Accept → fight in about 1–2 s plus the intro, against 15–22 s now.
+
+Test setup: two instances on one PC (second Steam account in a Hyper-V GPU-P VM), both running the research build, then one real match before release.
+
+## Implemented in v1.1.0 (two PCs, two Steam accounts, research build)
+
+Accept → "Ready, Fight": 25.3 s → 10.8–12.5 s. All addresses below are found by signature in the code; listed for reference only.
+
+| Step | Before | After | How |
+|---|---|---|---|
+| Mod check | n/a | 0.05 s | HELLO on Steam P2P channel `0x7352` (`ISteamNetworking` vtable 0/2). Opponent SteamID: `FromSM2MemberId` 0x3537a0 (doSend's lookup), member id from the battle-start sync logs |
+| Session handshake | 9.4 s | 2.7 s | `SUBSTAT_SESSION_REMATCH_CHECK_BATTLE_START` (0x34, handler 0x373430): 180-frame delay (`NetInterCS+0x18a4`), then lobby states 7 at `NetManager+0x3b8/+0x3b9`, owner sets session state `+0x3a5 = 6`. Mod clears the delay, sets both 7, owner sends GO over P2P, other side sets 6. Left: the fixed 2 s `BATTLE_START_SYNC` |
+| `network_setup` | 6.7 s | 1.0 s | RTT object `NetManager+0x20`: reset 0x3a1eb0(rtt, full) and start 0x3a2d50(rtt, full); full=0 keeps the 16-slot sample ring, count `+0x150` (>16 = done) and estimate `+0x154`, which battle init copies into `m_nFixedRTT` (0x3a1770). The game uses full=0 itself in its continuous modes |
+| Reset + stage reload + intro | 7–9 s | same | kept on purpose: the reload restores broken walls/floors; intros stay skippable by players as usual |
+
+Peer protocol version 2 (v1 mods fall back to the normal rematch). Disconnect or version mismatch at any step → the game's own lobby path.
