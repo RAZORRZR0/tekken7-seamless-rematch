@@ -3,3 +3,8 @@
 dinput8.dll
 dist/
 rematch_inplace.on
+*.o
+obj/
+*.res
+*.lib
+*.exp

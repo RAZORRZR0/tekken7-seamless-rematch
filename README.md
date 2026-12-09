@@ -30,7 +30,7 @@ Files the mod creates next to the exe:
 | `rematch_mod.log` | Status and error log, recreated each launch |
 | `rematch_overlay.off` | You create it to disable the overlay entirely (rematch follows `rematch_inplace.on`) |
 
-No runtime dependencies beyond Windows itself (statically linked; needs `d3d11.dll` and `D3DCOMPILER_47.dll`, which ship with Windows 10/11).
+No runtime dependencies beyond Windows itself (static MSVC runtime; needs `d3d11.dll` and `D3DCOMPILER_47.dll`, which ship with Windows 10/11).
 
 ## How it works (short)
 
@@ -56,8 +56,10 @@ Full reverse-engineering notes, addresses and the crash post-mortems are in [REM
 ```
 tekken7-seamless-rematch/
 ├── dinput8.cpp             # the whole mod: DirectInput8 proxy, patcher, rematch thunk, overlay
-├── imgui_user_config.h     # routes ImGui asserts to the log instead of abort()
-├── build.bat               # MinGW-w64 build (release / research)
+├── imgui_user_config.h     # routes ImGui asserts to the log; disables unused ImGui features
+├── dinput8.rc              # version info resource
+├── smoke.cpp               # smoke test against the real game exe
+├── build.bat               # MSVC build (release / research / smoke)
 ├── REMATCH_RESEARCH.md     # reverse-engineering notes, addresses, crash post-mortems
 ├── LICENSE                 # MIT (this project)
 ├── README.md
@@ -79,12 +81,17 @@ TekkenGame/Binaries/Win64/
 
 ## Build
 
-Requires MSYS2 MinGW-w64 `g++` (`C:\msys64\mingw64\bin`).
+Requires Visual Studio 2022 Build Tools (C++ workload). Intermediate files go to `obj\`.
 
 ```
-build.bat            :: release build -> dinput8.dll
-build.bat research   :: adds full game-trace logging and UE ProcessEvent probe
+build.bat                     :: release build -> dinput8.dll
+build.bat research            :: adds full game-trace logging and UE ProcessEvent probe
+build.bat smoke "<game>\TekkenGame-Win64-Shipping.exe"   :: smoke test, prints PASS
 ```
+
+The smoke test patches a mapped copy of the game exe (never runs it), checks every patch site and stub, then draws the overlay menu through a real D3D11 swap chain.
+
+**Antivirus.** v1.0.0 was built with MinGW and Windows Defender flagged it as `Trojan:Win32/Wacatac.B!ml`, a machine-learning false positive. The static winpthread runtime added `OpenProcess`/`Get/SetThreadContext`/`SuspendThread` imports that the mod never calls, and static MinGW DLLs score badly in general. v1.0.1 is built with MSVC, has no such imports (the release build fails if they come back) and carries version info. Microsoft Defender and Symantec report it clean. A few heuristic engines (ESET, Cynet, Bkav) may still flag it. The full source is here to build and check yourself.
 
 ## Credits
 

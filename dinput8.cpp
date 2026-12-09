@@ -8,15 +8,20 @@
 #include <share.h>
 #include <stdint.h>
 #include <string.h>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_win32.h"
 #include "imgui/imgui_impl_dx11.h"
 
 #ifndef RESEARCH
 #define RESEARCH 0  // release: log only status/errors, fresh file per launch, no UE ProcessEvent probe
+#endif
+// Release builds must not pull in libstdc++/winpthread: static winpthread imports OpenProcess, Suspend/ResumeThread
+// and Get/SetThreadContext, which (with VirtualProtect) make Defender's ML flag the DLL as Trojan:Win32/Wacatac.B!ml.
+// build.bat fails the release build if those imports come back.
+#if RESEARCH
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #endif
 
 // ---------- proxy export ----------
@@ -152,28 +157,28 @@ static uint8_t* FindPattern(uint8_t* base, size_t size, const uint8_t* pattern, 
 }
 
 // rel32 calls need a target within +-2GB, so stubs live in an executable page next to the exe.
+// The page is RX (never RWX-allocated, an AV shellcode heuristic); stubs are written through WriteCode.
 static uint8_t* g_slots;
 static size_t g_slotUsed;
 
-static uint8_t* NearAlloc(size_t n) {
+static uint8_t* NearAlloc(const void* code, size_t n) {
     if (!g_slots) {
         uintptr_t lo = (uintptr_t)g_base > 0x7FF00000 ? (uintptr_t)g_base - 0x7FF00000 : 0x10000;
         for (uintptr_t a = (uintptr_t)g_base - 0x10000; a > lo; a -= 0x10000)
-            if ((g_slots = (uint8_t*)VirtualAlloc((void*)a, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE))) break;
+            if ((g_slots = (uint8_t*)VirtualAlloc((void*)a, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ))) break;
         if (!g_slots) return NULL;
     }
     if (g_slotUsed + n > 0x1000) return NULL;
     uint8_t* s = g_slots + g_slotUsed;
     g_slotUsed += (n + 15) & ~(size_t)15;
+    WriteCode(s, code, n);
     return s;
 }
 
 static uint8_t* NearJump(void* target) {
-    uint8_t* s = NearAlloc(14);
-    if (!s) return NULL;
-    s[0] = 0xFF; s[1] = 0x25; memset(s + 2, 0, 4);  // jmp [rip+0]
+    uint8_t s[14] = {0xFF, 0x25};  // jmp [rip+0]
     memcpy(s + 6, &target, 8);
-    return s;
+    return NearAlloc(s, sizeof s);
 }
 
 // Redirect `call rel32` at rva to hook; returns the original callee or NULL if the site doesn't match.
@@ -269,10 +274,8 @@ static bool BuildRetryThunk() {
     uint8_t* reset = g_base + RVA_RETRY_RESET;
     memcpy(code + 28, &glob, 8);
     memcpy(code + 59, &reset, 8);
-    uint8_t* t = NearAlloc(sizeof code);
+    uint8_t* t = NearAlloc(code, sizeof code);
     if (!t) return false;
-    memcpy(t, code, sizeof code);
-    FlushInstructionCache(GetCurrentProcess(), t, sizeof code);
     g_retryReset = (Fn4)t;
     return true;
 }
@@ -310,7 +313,8 @@ static uint64_t Wrap(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
 static Fn4 g_wraps[] = {Wrap<0>, Wrap<1>, Wrap<2>, Wrap<3>, Wrap<4>, Wrap<5>, Wrap<6>, Wrap<7>, Wrap<8>, Wrap<9>};
 static_assert(sizeof g_wraps / sizeof *g_wraps == sizeof g_sites / sizeof *g_sites, "one wrapper per site");
 
-// ---------- UE probe: UObject::ProcessEvent ----------
+#if RESEARCH
+// ---------- UE probe: UObject::ProcessEvent (research builds only) ----------
 // Layout from UnrealModLoader EngineInfo + disassembly (UE 4.13 fork):
 //   UObject: Name(FName) +0x18, Outer +0x20. GNames global -> {FNameEntry** chunks[128]; int32 num @+0x400},
 //   16384 entries per chunk; FNameEntry: Index @0 (bit0 = wide), name @+0x10.
@@ -421,6 +425,7 @@ static void InstallUEProbe(PIMAGE_SECTION_HEADER rdata) {
     bool direct = PatchCall(RVA_PE_DIRECT_CALL, RVA_PROCESS_EVENT, hook) != NULL;
     Log("[+] ProcessEvent hooked: %zu vtable slots, direct call %s", patched, direct ? "ok" : "MISSING");
 }
+#endif
 
 // ---------- ImGui overlay (F7) ----------
 // Hooks IDXGISwapChain::Present/ResizeBuffers through the vtable shared by every swap chain dxgi creates
@@ -611,7 +616,9 @@ static DWORD WINAPI PatchThread(LPVOID) {
         g_inplace = g_inplaceReady && GetFileAttributesA(INPLACE_FILE) != INVALID_FILE_ATTRIBUTES;
         if (!g_inplaceReady) Log("[-] seamless rematch anchors mismatch; feature unavailable");
         Log("[+] Seamless rematch %s", g_inplace ? "ON" : "off");
-        if (RESEARCH) InstallUEProbe(rdata);
+#if RESEARCH
+        InstallUEProbe(rdata);
+#endif
         g_crashStep = &g_overlayStep;
         if (GetFileAttributesA("rematch_overlay.off") == INVALID_FILE_ATTRIBUTES) InstallOverlay();
         else Log("[*] Overlay disabled (rematch_overlay.off); seamless rematch follows rematch_inplace.on");
