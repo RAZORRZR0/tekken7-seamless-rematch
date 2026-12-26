@@ -1,5 +1,5 @@
 @echo off
-rem MSVC build of the dinput8.dll proxy -> copy next to TekkenGame-Win64-Shipping.exe
+rem MSVC build of t7rematch.asi -> copy next to TekkenGame-Win64-Shipping.exe
 rem   build.bat                 release (quiet log, overlay, seamless rematch)
 rem   build.bat research        same + full game trace / match-loop / UE probes in rematch_mod.log
 rem   build.bat smoke <exe>     build smoke.exe and run it against TekkenGame-Win64-Shipping.exe
@@ -15,12 +15,12 @@ set LIBS=d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib gdi32.lib user32.lib
 if /i "%1"=="smoke" goto smoke
 set DEFS=
 if /i "%1"=="research" set DEFS=/DRESEARCH=1
-rc /nologo /fo obj\dinput8.res dinput8.rc || exit /b 1
-cl %CFLAGS% %DEFS% dinput8.cpp %IMGUI% obj\dinput8.res /Fo:obj\ /LD /Fe:dinput8.dll /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /IMPLIB:obj\dinput8.lib %LIBS% >nul || exit /b 1
+rc /nologo /fo obj\rematch.res rematch.rc || exit /b 1
+cl %CFLAGS% %DEFS% rematch.cpp %IMGUI% obj\rematch.res /Fo:obj\ /LD /Fe:t7rematch.asi /link /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /IMPLIB:obj\rematch.lib %LIBS% >nul || exit /b 1
 rem Injection-style imports (OpenProcess, Get/SetThreadContext, ...) are what AV ML keys on. Fail if any appear.
 rem (research builds are exempt: the UE probe reads memory through ReadProcessMemory)
-if /i not "%1"=="research" dumpbin /nologo /imports dinput8.dll | findstr /i "OpenProcess ThreadContext SuspendThread ProcessMemory" && (echo ERROR: injection-style imports in dinput8.dll & exit /b 1)
-echo built dinput8.dll %1
+if /i not "%1"=="research" dumpbin /nologo /imports t7rematch.asi | findstr /i "OpenProcess ThreadContext SuspendThread ProcessMemory" && (echo ERROR: injection-style imports in t7rematch.asi & exit /b 1)
+echo built t7rematch.asi %1
 exit /b 0
 
 :smoke

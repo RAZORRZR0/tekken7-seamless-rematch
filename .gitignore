@@ -8,3 +8,6 @@ obj/
 *.res
 *.lib
 *.exp
+*.asi
+*.pak
+__pycache__/

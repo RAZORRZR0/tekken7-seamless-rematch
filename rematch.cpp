@@ -1,4 +1,4 @@
-// Tekken 7 seamless online rematch (dinput8.dll proxy) + ImGui overlay (F7).
+// Tekken 7 seamless online rematch (t7rematch.asi, load with any ASI loader) + ImGui overlay (F7).
 // Build: build.bat (release) / build.bat research (adds full game trace, match-loop and UE probes to the log).
 // No exe version pin: every game address comes from a unique byte signature (see CONTRIBUTING.md); a feature whose
 // signatures don't match this exe stays off and the game behaves normally. Settings: rematch_mod.ini.
@@ -25,22 +25,6 @@
 #include <unordered_set>
 #endif
 
-// ---------- proxy export ----------
-typedef HRESULT (WINAPI *DirectInput8Create_t)(HINSTANCE, DWORD, REFIID, LPVOID*, void*);
-static DirectInput8Create_t g_pfnDirectInput8Create = NULL;
-
-extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(
-    HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID *ppvOut, void *punkOuter)
-{
-    if (!g_pfnDirectInput8Create) {
-        char sysPath[MAX_PATH];
-        GetSystemDirectoryA(sysPath, MAX_PATH);
-        strcat_s(sysPath, "\\dinput8.dll");
-        HMODULE hReal = LoadLibraryA(sysPath);
-        if (hReal) g_pfnDirectInput8Create = (DirectInput8Create_t)GetProcAddress(hReal, "DirectInput8Create");
-    }
-    return g_pfnDirectInput8Create ? g_pfnDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter) : E_FAIL;
-}
 
 // ---------- log ----------
 // Win32 WriteFile, no CRT stdio: msvcrt's text-mode _write reserves 15.5 KB of stack per flush
@@ -99,12 +83,25 @@ static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* e) {
     Log("[!] exception 0x%08lx at %s+0x%llx (addr 0x%llx) thread %lu overlay step %s", code, base ? base + 1 : name,
         (unsigned long long)((uint8_t*)pc - (uint8_t*)mod), (unsigned long long)e->ExceptionRecord->ExceptionInformation[1],
         GetCurrentThreadId(), g_crashStep ? *g_crashStep : "-");
+    // backtrace through the unwind tables (game frames as exe+rva)
+    CONTEXT c = *e->ContextRecord;
+    char bt[512]; int len = 0;
+    for (int i = 0; i < 12 && c.Rip && len < (int)sizeof bt - 32; ++i) {
+        DWORD64 img; PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &img, NULL);
+        len += sprintf(bt + len, " %s%llx", img == (DWORD64)GetModuleHandleA(NULL) ? "+" : "?",
+                       (unsigned long long)(img ? c.Rip - img : c.Rip));
+        if (!f) { c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; continue; }  // leaf
+        void* hd; DWORD64 est;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, c.Rip, f, &c, &hd, &est, NULL);
+    }
+    Log("[!] backtrace:%s", bt);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // Set when the game logs a mutually accepted online rematch (playermatch_revenge, accept path), and when
 // the session layer finishes its rematch handshake (battle connection re-established).
 static volatile bool g_rematchAccepted, g_sessionIdle;
+static volatile bool g_fastStarted;  // fast battle connect done, up to Ready-Fight: see HookRoomWait
 
 // Overlay state: what the rematch path is doing, and Accept -> Ready-Fight time of the last rematch.
 static const char* volatile g_status = "Idle";
@@ -117,6 +114,11 @@ static volatile DWORD g_acceptTick, g_lastRematchMs;
 // Its SteamID comes from the game's own FromSM2MemberId (see OpponentSteamId). The IDConMap log is not usable:
 // only the room owner prints it.
 static volatile LONG g_oppMember = -1;
+// Online match made (NetInterCS::MatchedAsHost/MatchedAsClient, before the battle's movesets load): this machine's
+// network side and when. The opponent's member id is also taken from the first battle packet sent to it
+// ("NetPacketManager: Send packet:[...][send_to:opp]"), which comes before the battle-start sync above.
+static volatile LONG g_mySide = -1;
+static volatile DWORD g_matchTick;
 
 // Replacement for the game's stripped debug printf (shipping build: save args + ret). 852 call sites on many
 // threads with format/argument pairs that never ran in retail; release builds format only the three we need.
@@ -128,6 +130,15 @@ static void GameTrace(const char* fmt, ...) {
     } else if (!strcmp(fmt, "member_id[%d]  sync_packet.nRoomMemberId[%d]\n")) {
         va_list a; va_start(a, fmt);
         g_oppMember = va_arg(a, int);
+        va_end(a);
+    } else if (!strncmp(fmt, "NetInterCS::MatchedAs", 21) && strstr(fmt, "[my side:%d]")) {
+        va_list a; va_start(a, fmt);
+        g_mySide = va_arg(a, int);
+        va_end(a);
+        g_matchTick = GetTickCount();
+    } else if (!strcmp(fmt, "NetPacketManager: Send packet:[id:%d][send_to:%d][recv_from:%d][seq:%d][reliable:%s][count:%d]\n")) {
+        va_list a; va_start(a, fmt);
+        va_arg(a, int); g_oppMember = va_arg(a, int);
         va_end(a);
     }
     bool revenge = !strncmp(fmt, "CBattleManagerConsole::playermatch_revenge : rematch [", 54);
@@ -145,6 +156,7 @@ static void GameTrace(const char* fmt, ...) {
         g_acceptTick = GetTickCount();
     }
     if (battleStat && strstr(buf, "[BATTLE_STAT_BATTLE_START_SYNC]->[BATTLE_STAT_IDLE]")) g_sessionIdle = true;
+    if (readyFight) g_fastStarted = false;
     if (readyFight && g_acceptTick) {
         g_lastRematchMs = GetTickCount() - g_acceptTick;
         g_acceptTick = 0;
@@ -241,9 +253,14 @@ static void* PatchCall(uint8_t* site, void* hook) {
 // connection; the in-place path runs only when the opponent's mod answers (else the game's normal rematch).
 static const int PEER_CHANNEL = 0x7352;            // "Rs": unused by the game (it reads its own channels only)
 static const uint32_t PEER_MAGIC = 0x52533754;     // "T7SR"
-static const uint8_t PEER_VERSION = 2;             // bump when the in-place sequence changes; mismatch = fallback
-enum : uint8_t { PEER_HELLO = 1, PEER_GO = 2 };
-struct PeerMsg { uint32_t magic; uint8_t version, type; uint16_t pad; };
+static const uint8_t PEER_VERSION = 4;             // bump when the in-place sequence changes; mismatch = fallback
+// HELLO flags: PEER_WANT_SS = this player picked Simple Select in the rematch dialog (opens it for both).
+// SS_STATE: the sender's own Simple Select panel (a = row | item<<8 | side<<16 | decided<<24, b = character index,
+// c = customized-slot index, d = fighter). SS_FINAL: a = cancelled, b = fighter, c = costume, d = custom slot.
+// ACCEPT: the sender accepted the rematch and waits (see HookSelecting). SYNC: the sender is at BATTLE_START_SYNC.
+enum : uint8_t { PEER_HELLO = 1, PEER_GO = 2, PEER_SS_STATE = 3, PEER_SS_FINAL = 4, PEER_ACCEPT = 5, PEER_SYNC = 6 };
+enum : uint16_t { PEER_WANT_SS = 1 };
+struct PeerMsg { uint32_t magic; uint8_t version, type; uint16_t flags; int32_t a, b, c, d; };
 
 // Transport, swappable for the smoke test. send/recv return false when nothing was sent/read.
 struct PeerLink {
@@ -280,14 +297,16 @@ static void PeerDrain(const PeerLink& l) { PeerMsg m; uint64_t f; while (l.recv(
 
 // Both sides run this after a mutual accept. Resends HELLO every 20 frames (and once more on receipt, so a
 // peer that started late still gets one) until the opponent's HELLO arrives or `frames` pass.
-static bool PeerHandshake(const PeerLink& l, uint64_t ctx, uint64_t opponent, int frames) {
-    const PeerMsg hello = {PEER_MAGIC, PEER_VERSION, PEER_HELLO, 0};
+static bool PeerHandshake(const PeerLink& l, uint64_t ctx, uint64_t opponent, int frames, uint16_t myFlags = 0,
+                          uint16_t* theirFlags = NULL) {
+    const PeerMsg hello = {PEER_MAGIC, PEER_VERSION, PEER_HELLO, myFlags};
     for (int f = 0; f < frames; ++f) {
         if (f % 20 == 0) l.send(opponent, hello);
         PeerMsg m; uint64_t from;
         while (l.recv(&m, &from))
             if (from == opponent && m.magic == PEER_MAGIC && m.type == PEER_HELLO) {
                 if (m.version != PEER_VERSION) { Log("PEER: opponent mod version %u, ours %u", m.version, PEER_VERSION); return false; }
+                if (theirFlags) *theirFlags = m.flags;
                 l.send(opponent, hello);
                 return true;
             }
@@ -354,10 +373,51 @@ static void LoadConfig(bool* seamless, bool* overlay) {
     *seamless = IniRead("Rematch", "Seamless", 1);  // safe default: the in-place path needs the opponent's mod too
     *overlay = IniRead("Overlay", "Enabled", 1);
 }
+// ---------- boot straight to the main menu ----------
+// CGameSequence::game_seq starts the attract loop (CAttractLoopConsole) through AttractNew(stack, noLogos, autoTitle)
+// (0x3e7320, call at 0x3e8192). The game passes noLogos=1 (no logos, no opening movie) and autoTitle=1 (CTitle accepts
+// without a press) when it returns to the title later; on the first boot we pass the same. The title's loading after
+// the press (save data, Steam checks) runs as usual, then the main menu opens.
+typedef void* (*AttractNew_t)(void* stack, uint8_t noLogos, uint32_t autoTitle);
+static AttractNew_t g_origAttract;
+static volatile LONG g_bootSeen;
+static void* HookAttract(void* stack, uint8_t noLogos, uint32_t autoTitle) {
+    if (!InterlockedExchange(&g_bootSeen, 1)) {  // first boot only; later returns to the title stay as the game has them
+        Log("[*] Boot: logos, opening movie and title screen skipped");
+        noLogos = 1; autoTitle = 1;
+    }
+    return g_origAttract(stack, noLogos, autoTitle);
+}
+static bool HookBoot() {
+    g_origAttract = (AttractNew_t)PatchCall(Sig("E8 ? ? ? ? 48 8B F8 80 78 60 00"), (void*)&HookAttract);
+    return g_origAttract != NULL;
+}
+
+// Portrait swap after an in-place rematch: the retry path re-runs HudSetup (0x4c5a70), which stores the portrait and
+// name-art textures at hud + slot*0x38 (slot = side ^ hud[+0x43]) while its bind loop reads hud + side*0x38 and flips
+// again. Offline the flip is always 0, so only an online client (flip 1) replaying in place sees the portraits swap;
+// the online HUD load (0x4c4a30) indexes by side. Point the store at the side index ([rsp+0x70]) like every other
+// texture there: imul r13, [rsp+0x78], 0x38 -> [rsp+0x70].
+static uint8_t* g_hudIconIdx;
+static bool FixHudPortraits() {
+    g_hudIconIdx = Sig("4C 6B 6C 24 78 38 48 8B 4E 20");
+    if (!g_hudIconIdx) return false;
+    const uint8_t side = 0x70;
+    WriteCode(g_hudIconIdx + 4, &side, 1);
+    return true;
+}
+
 static bool g_inplaceReady;          // all anchors verified, thunk built
 static volatile bool g_inplace;      // user toggle (overlay / file)
 static Fn4 g_retryReset, g_networkSetup, g_waitFrames, g_msgboxClose;
 static uint8_t** g_msgbox;
+static uint8_t* g_retrySlot2;  // retry handler's `mov edx, 2` (second player's slot) in its character-change branch
+// Offline-only writes of that branch (offsets from g_retrySlot2), skipped on an online reload so the match's own
+// settings stay: setup+4 local side (0x2c8bb0), setup+8 screen mirror = 0 (0x10d05d0), setup+9/+0xa side flags = 0
+// (0x2c8bc0 x2), stage from the first slot (0x2c8bd0), setup+0x97c battle seed = local random (both machines must
+// keep the seed the host sent as nRandSeed, or intros and everything random differ).
+static const struct { uint8_t off, len; } KEEP[] = {{0x3c, 5}, {0x4c, 5}, {0x61, 5}, {0x78, 5}, {0x8d, 5}, {0xb4, 6}};
+static uint8_t g_keepOrig[6][6];
 
 static bool BuildRetryThunk() {
     const uint8_t prologue[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30,
@@ -390,12 +450,38 @@ static bool BuildRetryThunk() {
         0x4C, 0x8B, 0x28,                                            // mov r13, [rax]
         0x41, 0xC6, 0x86, 0xAC, 0, 0, 0, 0,                          // mov byte [r14+0ACh], 0
         0x41, 0xC6, 0x86, 0xA2, 0, 0, 0, 1,                          // mov byte [r14+0A2h], 1: reload stage (0x3f8600) like offline VS
-        0x31, 0xF6,                                                  // xor esi, esi
+        // the prologue's game-setup object (0x3fa331..0x3fa349): rsi and [rsp+80h]; the character-change path
+        // reads it back after HudSetup (0x3fa9b5 -> 0x3faba0), and [rsp+80h] is our caller's shadow space otherwise
+        0x49, 0x8D, 0x8D, 0x60, 0x04, 0, 0,                          // lea rcx, [r13+460h]
+        0x48, 0x8B, 0x01, 0xFF, 0x50, 0x10,                          // mov rax, [rcx]; call [rax+10h]
+        0x48, 0x8B, 0xC8,                                            // mov rcx, rax
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,                          // mov rax, setup getter (0x26061b0)
+        0xFF, 0xD0,                                                  // call rax
+        0x48, 0x8B, 0xF0,                                            // mov rsi, rax
+        0x48, 0x89, 0x84, 0x24, 0x80, 0, 0, 0,                       // mov [rsp+80h], rax
         0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,                          // mov rax, reset entry
         0xFF, 0xE0,                                                  // jmp rax (returns to our caller, al = 1)
     };
+    static const uint8_t setup[] = {0x4C, 0x8B, 0xF1, 0x4C, 0x8B, 0xFA, 0x49, 0x8D, 0x8D, 0x60, 0x04, 0, 0,
+                                    0x48, 0x8B, 0x01, 0xFF, 0x50, 0x10, 0x48, 0x8B, 0xC8, 0xE8};  // 0x3fa32b..0x3fa341
+    if (memcmp(h + 0x1b, setup, sizeof setup) || memcmp(h + 0x36, "\x48\x8B\xF0\x48\x89\x84\x24\x80\x00\x00\x00", 11))
+        return false;
+    uint8_t* getter = Rel32(h + 0x32);
     memcpy(code + 28, &glob, 8);
-    memcpy(code + 59, &reset, 8);
+    memcpy(code + 73, &getter, 8);
+    memcpy(code + 96, &reset, 8);
+    uint8_t* s2 = Sig("BA 02 00 00 00 48 8B E8");  // 0x3fa671: rsi = slot(2) for the character-change branch
+    // its first slot: `mov edx, 1` 0x11 bytes before; setup+4 (local side) from `mov ebx, [rbp+68h]` at +0x29
+    g_retrySlot2 = s2 && reset < s2 && s2 < t && !memcmp(s2 - 0x11, "\xBA\x01\x00\x00\x00", 5) ? s2 : NULL;
+    if (g_retrySlot2) {  // each skipped write must be exactly the call/store described at KEEP
+        static const char* const body[5] = {"\x89\x51\x04\xC3", "\xC6\x41\x08\x00\xC3", "\x83\xFA\x02\x73\x07\x8B\xC2\x44\x88\x44\x08\x09",
+                                            "\x83\xFA\x02\x73\x07\x8B\xC2\x44\x88\x44\x08\x09", "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x89\x51\x14"};
+        static const size_t bodyLen[5] = {4, 5, 12, 12, 18};
+        bool ok = !memcmp(s2 + 0xb4, "\x89\x98\x7C\x09\x00\x00", 6);
+        for (int i = 0; i < 5 && ok; ++i) ok = s2[KEEP[i].off] == 0xE8 && !memcmp(Rel32(s2 + KEEP[i].off + 1), body[i], bodyLen[i]);
+        if (ok) for (int i = 0; i < 6; ++i) memcpy(g_keepOrig[i], s2 + KEEP[i].off, KEEP[i].len);
+        else g_retrySlot2 = NULL;
+    }
     uint8_t* thunk = NearAlloc(code, sizeof code);
     if (!thunk) return false;
     g_retryReset = (Fn4)thunk;
@@ -429,6 +515,13 @@ static uint64_t OpponentSteamId() {
     g_memberLookup(client, &id, (uint16_t)opp);
     return id;
 }
+// For t7backport.asi's online season sync (any thread): the opponent's SteamID (0 = unknown), this machine's
+// network side of the last online match (-1 = none yet) and the ms since that match was made.
+extern "C" __declspec(dllexport) uint64_t T7SR_OnlineMatch(int* mySide, DWORD* msSince) {
+    *mySide = g_mySide;
+    *msSince = GetTickCount() - g_matchTick;
+    return OpponentSteamId();
+}
 static const int PEER_WAIT_FRAMES = 60 * 10;  // like T8's requester: give up 10 s after accept -> normal rematch
 
 // Fast battle start. SUBSTAT_SESSION_REMATCH_CHECK_BATTLE_START (substate 0x34, handler 0x373430, every frame on the
@@ -459,6 +552,7 @@ static void HookCheckBattle(uint8_t* self) {
     g_origCheckBattle(self);
     if (g_fastArmed && nm && nm[0x3a5] == 6) {
         g_fastArmed = false;
+        g_fastStarted = true;
         g_fastLink->send(g_fastOpp, {PEER_MAGIC, PEER_VERSION, PEER_GO, 0});  // the other side may still wait
         Log("FAST: session state 6 -> battle connect");
     }
@@ -496,6 +590,106 @@ static uint64_t RttFull(uint8_t* rtt, uint64_t full) {
 static void HookRttReset(uint8_t* rtt, uint64_t full) { g_origRttReset(rtt, RttFull(rtt, full)); }
 static void HookRttStart(uint8_t* rtt, uint64_t full) { g_origRttStart(rtt, RttFull(rtt, full)); }
 
+// Accept without the lobby. After "Rematch" the revenge handler (0x3f9d80) shows "Connecting..." and polls
+// IsPlayerMatchRematchSelecting (0x37d750) every frame until both lobby states (+0x3b8/+0x3b9) read accepted (14); each
+// press takes 3-4 s of lobby relay to get there. Polling means this player accepted, so say so over P2P, every 20 frames;
+// an ACCEPT (or the HELLO that follows it) from the opponent sets both states at once. What was queued before our own
+// press is dropped: the opponent may have timed out since, and resends while it still waits.
+typedef bool (*NmTest_t)(uint8_t* nm);
+static NmTest_t g_origSelecting, g_isOwner;
+static int g_selFrame;                 // polls since the rematch dialog closed
+static bool HookSelecting(uint8_t* nm) {
+    uint64_t opp = g_inplaceReady && g_inplace ? OpponentSteamId() : 0;
+    if (opp && nm) {
+        PeerMsg m; uint64_t from; bool accepted = false;
+        while (g_fastLink->recv(&m, &from))
+            if (from == opp && m.magic == PEER_MAGIC && m.version == PEER_VERSION && (m.type == PEER_ACCEPT || m.type == PEER_HELLO)) accepted = true;
+        if (g_selFrame % 20 == 0) g_fastLink->send(opp, {PEER_MAGIC, PEER_VERSION, PEER_ACCEPT, 0});
+        if (accepted && g_selFrame) {
+            if (nm[0x3b8] != 14 || nm[0x3b9] != 14) Log("FAST: both accepted (P2P), lobby not waited for");
+            nm[0x3b8] = nm[0x3b9] = 14;
+        }
+        ++g_selFrame;
+    }
+    return g_origSelecting(nm);
+}
+
+// SubState_SessionRoomBattleWait (0x36fb50, substate 0x31, every frame until the room ends). When session state +0x3a5
+// reads 7 it goes to the battle-start check; the owner sets 7 itself once both battlers' states are "done" (1, 10, 14, 15).
+//   before the fast start: the other side doesn't wait for the owner's 7 to come through the lobby
+//   after it (up to Ready-Fight): lobby updates still on their way carry the old 7 / 10 / 14, which would start the battle
+//   connect a second time; put back what the running match has
+static Sub_t g_origRoomWait;
+static void HookRoomWait(uint8_t* self) {
+    uint8_t* nm = *g_netMgr;
+    if (nm && g_fastStarted) {
+        if (nm[0x3a5] == 7) nm[0x3a5] = 6;
+        for (int i = 0x3b8; i < 0x3ba; ++i) if (nm[i] < 16 && (0xc402 >> nm[i] & 1)) nm[i] = 7;
+    } else if (nm && g_fastArmed && (nm[0x3a5] == 5 || nm[0x3a5] == 6) && !g_isOwner(nm)) nm[0x3a5] = 7;
+    g_origRoomWait(self);
+}
+
+// BATTLE_STAT_BATTLE_START_SYNC (0x371f30) only counts 120 frames (+0x28) so that both sides are surely done connecting.
+// Ask instead: go on as soon as the opponent says it is here too. No answer: the 120 frames run as usual.
+static Sub_t g_origStartSync;
+static volatile bool g_syncArmed;
+static void HookStartSync(uint8_t* self) {
+    uint32_t& frame = *(uint32_t*)(self + 0x28);
+    if (g_syncArmed) {
+        PeerMsg m; uint64_t from; bool here = false;
+        const PeerMsg sync = {PEER_MAGIC, PEER_VERSION, PEER_SYNC, 0};
+        if (frame % 20 == 0) g_fastLink->send(g_fastOpp, sync);
+        while (!here && g_fastLink->recv(&m, &from)) here = from == g_fastOpp && m.magic == PEER_MAGIC && m.type == PEER_SYNC;
+        if (here) { Log("FAST: both connected after %u frames", frame); g_fastLink->send(g_fastOpp, sync); frame = 121; }
+        if (frame > 120) g_syncArmed = false;
+    }
+    g_origStartSync(self);
+}
+
+// network_setup's peer sync looks for the opponent's answer (packet 0x14) every 30 frames and waits 30 more after it. In
+// our in-place network_setup: look every frame, go on right after a "ready" (1). A "not ready" (0) keeps the 30-frame
+// pace, since the loop gives up after 120 rounds.
+typedef uint32_t (*GetSync_t)(uint8_t* nm);
+typedef bool (*HasPacket_t)(uint8_t* netInter, uint64_t id);
+static GetSync_t g_origGetSync;
+static HasPacket_t g_hasPacket;
+static uint32_t g_lastSync;
+static uint32_t HookGetSync(uint8_t* nm) { return g_lastSync = g_origGetSync(nm); }
+static uint64_t HookSyncWait(uint64_t ctx, uint64_t n, uint64_t c, uint64_t d) {
+    if (!g_reuseRtt || g_lastSync == 0) return g_waitFrames(ctx, n, c, d);
+    uint8_t* nm;
+    do g_waitFrames(ctx, 1, 0, 0);
+    while (--n && g_lastSync != 1 && (nm = *g_netMgr) && *(uint8_t**)(nm + 0x28) && !g_hasPacket(*(uint8_t**)(nm + 0x28), 0x14));
+    return 0;
+}
+
+static bool HookFastConnect() {  // after HookCheckBattleStart (g_netMgr)
+    if (!g_origCheckBattle) return false;
+    uint8_t* s1 = Sig("E8 ? ? ? ? 84 C0 74 12 BA 01 00 00 00");                      // 0x3f9ec7, the wait loop
+    uint8_t* s2 = Sig("E8 ? ? ? ? 84 C0 75 16 48 8B 0D ? ? ? ? E8 ? ? ? ?");         // 0x3f9ee9, after it
+    uint8_t* sel = Sig("80 B9 A5 03 00 00 05 72 F0 0F B6 91 B8 03 00 00");           // 0x37d79e: the offsets used above
+    uint8_t* room = Sig("E8 ? ? ? ? E9 ? ? ? ? 48 8B CB E8 ? ? ? ? E9 ? ? ? ? 48 8B CB E8 ? ? ? ? E9 ? ? ? ? 48 8B CB E8 ? ? ? ? E9 ? ? ? ? 48 8B CB E8 ? ? ? ? EB 78");  // 0x375b30
+    uint8_t* roomFn = Sig("48 8D 99 A4 03 00 00 48 8D A9 E8 02 00 00 E8 ? ? ? ? 84 C0");  // 0x36fb7e
+    if (s1 && s2 && sel && room && roomFn && Rel32(s1 + 1) == Rel32(s2 + 1) && Rel32(s1 + 1) == sel - 0x4e && Rel32(room + 1) == roomFn - 0x2e) {
+        g_isOwner = (NmTest_t)Rel32(roomFn + 15);
+        g_origRoomWait = (Sub_t)PatchCall(room, (void*)&HookRoomWait);  // first: the others rely on its guard
+        g_origSelecting = (NmTest_t)Rel32(s1 + 1);
+        PatchCall(s1, (void*)&HookSelecting); PatchCall(s2, (void*)&HookSelecting);
+    }
+    uint8_t* st = Sig("E8 ? ? ? ? EB 26 48 8B CB E8 ? ? ? ? EB 1C 48 8B CB E8 ? ? ? ? EB 12 48 8B CB E8 ? ? ? ? EB 08 48 8B CB E8 ? ? ? ? FF 43 28");  // 0x369433
+    if (st && !memcmp(Rel32(st + 1), "\x40\x53\x48\x83\xEC\x20\x83\x79\x28\x78", 10)) g_origStartSync = (Sub_t)PatchCall(st, (void*)&HookStartSync);
+    uint8_t* gs = Sig("E8 ? ? ? ? 85 C0 74 0B 41 3B C6");                            // 0x3f998b
+    uint8_t* w = Sig("E8 ? ? ? ? FF C7 83 FF 78 77 0B");                             // 0x3f9a08
+    uint8_t* fn = gs ? Rel32(gs + 1) : NULL;
+    if (fn && w && (Fn4)Rel32(w + 1) == g_waitFrames && !memcmp(fn + 0x12, "\xBA\x14\x00\x00\x00\xE8", 6)) {
+        g_hasPacket = (HasPacket_t)Rel32(fn + 0x18);
+        g_origGetSync = (GetSync_t)PatchCall(gs, (void*)&HookGetSync);
+        PatchCall(w, (void*)&HookSyncWait);
+    }
+    Log("[*] fast connect: accept %d, start sync %d, peer sync %d", !!g_origRoomWait, !!g_origStartSync, !!g_origGetSync);
+    return g_origRoomWait && g_origStartSync && g_origGetSync;
+}
+
 // The one `call target` in [from, from+len), NULL if none or several.
 static uint8_t* FindCallIn(uint8_t* from, size_t len, uint8_t* target) {
     uint8_t* hit = NULL;
@@ -516,18 +710,346 @@ static bool HookRttReuse() {
     return g_origRttReset && g_origRttStart;
 }
 
+// ---------- Simple Select in the online rematch dialog ----------
+// Offline VS's retry menu has "Simple Select": SwfCharacterSelectSimple (made by 0x3f25b0(list), coroutine
+// 0x478430, movie SW_UI_CharacterSelect_Simple) over the live stage, then the retry handler's character-change
+// branch (+0xac = 1) reloads both fighters in place. Online the rematch dialog (0x507e90) only offers the countdown
+// "Rematch" and a decline. We add the game's own "Simple Select" entry (S2_003_qsel_000) as entry 2; the dialog's
+// index->action table (0x284b7c0 = {0, 3, 0}) already treats index 2 as "rematch". If either player picks it, both
+// mods open the overlay after the rematch handshake.
+// Panels: block i at obj+0x688+i*0x378 (+0x200 row, +0x20c item, +0x218 side, +0x220 character index, +0x23c slot
+// index, +0x256 decided, +0x25c fighter). Panel 0 = this player (player slot 1); panel 1 = the opponent (slot 3
+// online). Each frame the per-side update 0x479c10(obj, ctx, side) reads its pad through 0x3ed510/0x3ed5f0 (held,
+// pressed); panel 0 reads the local pad, panel 1 gets no input and mirrors the opponent's panel state (SS_STATE).
+// Both decided (+0x8de, +0xc56) ends it; +0x670 = cancelled. The game's end-of-overlay fix-ups (0x477090 / 0x47b070)
+// use offline slots 0/2, so they are skipped online; the picks are exchanged (SS_FINAL) and written into slots 1/3,
+// sides restored, and the retry handler's branch runs with its "second player" slot read as 3.
+typedef uint8_t* (*SsMake_t)(void* list);
+typedef uint8_t* (*SsTask_t)(void* tasks);
+typedef void (*SsFree_t)(void* list, void* obj);
+typedef void (*SsSide_t)(uint8_t* obj, uint64_t ctx, uint64_t side);
+typedef void (*Pad_t)(void* mgr, uint32_t* out, uint64_t port);
+typedef void (*SsVoid_t)(uint8_t* obj);
+typedef uint8_t* (*Slot_t)(void* mgr, uint64_t idx);
+typedef void (*SlotSet_t)(uint8_t* slot, uint64_t v);
+typedef void (*MenuAdd_t)(void* menu, const char* text, uint64_t idx, uint64_t a4, int32_t a5);
+typedef int32_t (*MenuSel_t)(void* menu);
+static SsTask_t g_ssTask; static SsMake_t g_ssMake; static SsFree_t g_ssFree; static SsSide_t g_ssOrigSide;
+static Pad_t g_padHeld, g_padPressed; static SsVoid_t g_ssOrigMirror, g_ssOrigApply;
+static Slot_t g_slot; static void** g_slotMgr; static SlotSet_t g_setFighter, g_setFighter2, g_setSide;
+static MenuAdd_t g_menuAdd; static MenuSel_t g_menuSel;
+static bool g_ssReady, g_ssEnabled;
+static volatile bool g_ssPicked;      // this player chose "Simple Select" in the rematch dialog
+static uint8_t* g_ssObj;              // overlay running online (game thread)
+static int g_ssSide = -1;             // panel being updated
+static int32_t g_ssRemote[4];         // opponent's panel state (SS_STATE a..d)
+static bool g_ssHaveRemote;
+static int g_ssFrame;                 // overlay frame (RunSimpleSelect loop)
+// Online countdown ([0x34d6938]): when it reaches 0 the per-side update decides every panel (0x532710), also the
+// mirrored one, and a decide on its Character row opens a sub-screen (obj+0x600+side*8) that stops its updates. The
+// rematch dialog's countdown is still registered while the overlay runs, so the overlay's updates don't see it.
+static void** g_ssTimer;
+static const int SS_BLOCK = 0x688, SS_STRIDE = 0x378;
+// Moveset row: online, row 2 of both panels is "Controller Settings" (item 3, text $Command_L2/_R2). With t7backport
+// loaded it picks this player's season instead: left/right/Decide cycle the seasons that have the panel's character
+// (Decide no longer opens the controller task). The pick goes to t7backport, whose load-time agreement with the
+// opponent applies it; the opponent's panel shows their pick (SS_STATE flags = season + 1).
+typedef void (*RawText_t)(void* movie, const char* var, const char* text, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef bool (*PadTest_t)(uint32_t* bits, uint64_t);
+static RawText_t g_rawText;   // 0x458250: Flash text variable, text as given (0x4570e0 looks up a message id)
+static PadTest_t g_isDecide;  // 0x2c3ed0: Decide in pressed bits (bit 12 or 13, by the confirm-button setting)
+static struct { int (*count)(); const char* (*name)(int); int (*has)(int, int); int (*loaded)(int); void (*set)(int); } g_bp;
+static int g_ssSeason, g_ssRemoteSeason;
+static bool FindBackport() {
+    if (g_bp.set) return true;
+    HMODULE m = GetModuleHandleA("t7backport.asi");
+    if (!m) return false;
+    g_bp.count = (int (*)())GetProcAddress(m, "T7BP_SeasonCount");
+    g_bp.name = (const char* (*)(int))GetProcAddress(m, "T7BP_SeasonName");
+    g_bp.has = (int (*)(int, int))GetProcAddress(m, "T7BP_SeasonHas");
+    g_bp.loaded = (int (*)(int))GetProcAddress(m, "T7BP_LoadedSeason");
+    g_bp.set = (void (*)(int))GetProcAddress(m, "T7BP_SetMySeason");
+    if (!g_bp.count || !g_bp.name || !g_bp.has || !g_bp.loaded || !g_bp.set) g_bp.set = NULL;
+    return g_bp.set != NULL;
+}
+static bool SsSeasonRow() { return g_bp.set && g_bp.count() > 1 && g_rawText && g_isDecide; }  // 1 = seasons switched off
+static void SsCycleSeason(int dir) {
+    int n = g_bp.count(), s = g_ssSeason, fighter = *(int32_t*)(g_ssObj + SS_BLOCK + 0x25c);
+    do s = (s + dir + n) % n; while (s && !g_bp.has(s, fighter));
+    g_ssSeason = s;
+}
+static void SsShowSeasons(uint8_t* obj) {
+    void* movie = *(void**)(obj + 0x40);
+    if (!movie) return;
+    char t[96];
+    _snprintf(t, sizeof t - 1, "Moveset: %s", g_bp.name(g_ssSeason)); t[sizeof t - 1] = 0;
+    g_rawText(movie, "$Command_L2", t, 0, 0, 0x400, 1, 0);
+    // ponytail: the opponent's index is read in this machine's season list (the shared package has the same
+    // folders); send the name if packages ever differ. Only the label: the load agrees by name.
+    if (g_ssRemoteSeason >= 0) _snprintf(t, sizeof t - 1, "Moveset: %s", g_bp.name(g_ssRemoteSeason));
+    else strcpy(t, "Moveset");
+    g_rawText(movie, "$Command_R2", t, 0, 0, 0x400, 1, 0);
+}
+
+static void HookMenuAdd(void* menu, const char* text, uint64_t idx, uint64_t a4, int32_t a5) {
+    g_menuAdd(menu, text, idx, a4, a5);
+    if (g_ssEnabled && g_inplace) g_menuAdd(menu, "S2_003_qsel_000", 2, 0, -1);  // after the decline entry
+}
+static int32_t HookMenuSel(void* menu) {
+    int32_t r = g_menuSel(menu);
+    g_ssPicked = r == 2;
+    if (g_ssPicked) Log("SS: Simple Select picked in the rematch dialog");
+    return r;
+}
+static void HookPad(bool pressed, void* mgr, uint32_t* out, uint64_t port) {
+    if (g_ssObj && g_ssSide == 1) { *out = 0; return; }  // one dword  // opponent's panel: mirrored, not driven
+    if (!g_ssObj) { (pressed ? g_padPressed : g_padHeld)(mgr, out, port); return; }
+    // this player's panel: any local pad (port 2). Presses are the held state's new bits, once per overlay frame:
+    // the game's own pressed read came back empty on one machine (left/right, which repeat from held, still moved).
+    static uint32_t held, prev, edge; static int frame = -1;
+    if (frame != g_ssFrame) {
+        frame = g_ssFrame;
+        uint32_t gp = 0;
+        g_padHeld(mgr, &held, 2); g_padPressed(mgr, &gp, 2);
+        edge = (held & ~prev) | gp;
+        if (RESEARCH && held != prev) Log("SS: held 0x%x", held);
+        if (RESEARCH && edge) Log("SS: my input 0x%x", edge);
+        prev = held;
+        uint8_t* b = g_ssObj + SS_BLOCK;
+        if (SsSeasonRow() && *(int32_t*)(b + 0x20c) == 3 && !b[0x256]) {  // Moveset row, panel not decided
+            uint32_t dm = 0x1000;
+            if (!g_isDecide(&dm, 0)) dm = 0x2000;
+            if (edge & (0xC | dm)) {
+                SsCycleSeason(edge & 4 ? -1 : 1);
+                Log("SS: my moveset -> %s", g_bp.name(g_ssSeason));
+                edge &= ~(0xC | dm);  // the game's Decide here would open the controller task
+            }
+        }
+    }
+    *out = pressed ? edge : held;
+}
+static void HookPadHeld(void* m, uint32_t* o, uint64_t p) { HookPad(false, m, o, p); }
+static void HookPadPressed(void* m, uint32_t* o, uint64_t p) { HookPad(true, m, o, p); }
+static void HookSsSide(uint8_t* obj, uint64_t ctx, uint64_t side) {
+    if (obj == g_ssObj && side == 1 && g_ssHaveRemote) {
+        uint8_t* b = obj + SS_BLOCK + SS_STRIDE;
+        *(int32_t*)(b + 0x200) = g_ssRemote[0] & 0xff;
+        *(int32_t*)(b + 0x20c) = (g_ssRemote[0] >> 8) & 0xff;
+        *(int32_t*)(b + 0x218) = (g_ssRemote[0] >> 16) & 0xff;
+        b[0x256] = (uint8_t)(g_ssRemote[0] >> 24);
+        *(int32_t*)(b + 0x220) = g_ssRemote[1];
+        *(int32_t*)(b + 0x23c) = g_ssRemote[2];
+        *(int32_t*)(b + 0x25c) = g_ssRemote[3];
+    }
+    g_ssSide = obj == g_ssObj ? (int)side : -1;
+    void* timer = NULL;
+    if (obj == g_ssObj) { timer = *g_ssTimer; *g_ssTimer = NULL; }
+    g_ssOrigSide(obj, ctx, side);
+    if (obj == g_ssObj) *g_ssTimer = timer;
+    g_ssSide = -1;
+}
+static void HookSsMirror(uint8_t* obj) { if (obj != g_ssObj) g_ssOrigMirror(obj); }  // offline slots 0/2
+static void HookSsApply(uint8_t* obj) { if (obj != g_ssObj) g_ssOrigApply(obj); }
+
+struct SlotSnap { int32_t fighter, costume, custom, side; };
+static SlotSnap Snap(uint8_t* s) { return {*(int32_t*)(s + 0x10), *(int32_t*)(s + 0xc0a8), *(int32_t*)(s + 0xc298), *(int32_t*)(s + 0x68)}; }
+static void Put(uint8_t* s, const SlotSnap& v) {
+    g_setFighter(s, v.fighter); g_setFighter2(s, v.fighter);
+    *(int32_t*)(s + 0xc0a8) = v.costume; *(int32_t*)(s + 0xc298) = v.custom;
+    g_setSide(s, v.side);
+}
+
+// The game wants this battle over (opponent left, disconnect, shutdown): m_is_term +0x97 / m_is_request_term +0x9a, which
+// each of its own wait loops checks every frame (0x3f9e30). Right after, it destroys the NetManager, and the overlay's
+// normal exit (confirm and cancel alike: 0x478867 -> 0x40be90 -> 0x37db40) reads it without a null check.
+static bool BattleEnding(uint64_t self) {
+    return ((uint8_t*)self)[0x97] || ((uint8_t*)self)[0x9a] || (g_netMgr && !*g_netMgr);
+}
+
+// Runs the overlay on both machines (game coroutine `ctx`); true = new picks are in slots 1 and 3.
+// False also when the battle is ending: the caller must check BattleEnding.
+static bool RunSimpleSelect(uint64_t self, uint64_t ctx, uint64_t opp) {
+    void* mgr = *g_slotMgr;
+    uint8_t *me = mgr ? g_slot(mgr, 1) : NULL, *them = mgr ? g_slot(mgr, 3) : NULL;
+    if (!me || !them) { Log("SS: player slots 1/3 missing -> plain rematch"); return false; }
+    const SlotSnap me0 = Snap(me), them0 = Snap(them);
+    Log("SS: open (me fighter %d side %d, opponent fighter %d side %d)", me0.fighter, me0.side, them0.fighter, them0.side);
+    g_ssHaveRemote = false;
+    g_ssRemoteSeason = -1;
+    g_ssSeason = 0;
+    if (FindBackport()) {
+        int s = g_bp.loaded(g_mySide);
+        g_ssSeason = s > 0 && s < g_bp.count() ? s : 0;
+        Log("SS: moveset row (t7backport, %d seasons), this player's last season %s%s", g_bp.count(), g_bp.name(g_ssSeason),
+            SsSeasonRow() ? "" : " - row off: game functions not found");
+    }
+    uint8_t* mb = *g_msgbox;  // "Connecting..." is modal: close it first, or it covers the panels and takes the input
+    if (mb && *(void**)(mb + 0x58)) { g_msgboxClose((uint64_t)mb, 0, 0, 0); Log("SS: message box closed"); }
+    uint8_t* obj = g_ssMake((uint8_t*)self + 0x50);
+    obj[0x641] = 1;  // two-player panels, both must decide (offline VS's mode)
+    // Per-side controller tasks (obj+0x10/+0x18): the coroutine makes them only in practice/offline VS, but its
+    // exit and the Controller Setup row wait on them. Online they stay NULL -> make them as practice mode does.
+    for (int i = 0; i < 2; ++i) {
+        uint8_t*& t = *(uint8_t**)(obj + 0x10 + i * 8);
+        if (t) continue;
+        t = g_ssTask(obj + 0x20);
+        t[0x2e] = 1; *(int32_t*)(t + 0x28) = 0; t[0x2c] = 0; t[0x2d] = 0;
+    }
+    g_ssObj = obj;
+    int32_t last[4] = {-1, -1, -1, -1};
+    bool peerFinal = false; PeerMsg fin = {};
+    int lastSeason = -1, lastRemote = -1;
+    for (int f = 0; !obj[0x5d8]; ++f) {
+        uint8_t* b = obj + SS_BLOCK;
+        int32_t st[4] = {(*(int32_t*)(b + 0x200) & 0xff) | (*(int32_t*)(b + 0x20c) & 0xff) << 8 |
+                         (*(int32_t*)(b + 0x218) & 0xff) << 16 | b[0x256] << 24,
+                         *(int32_t*)(b + 0x220), *(int32_t*)(b + 0x23c), *(int32_t*)(b + 0x25c)};
+        if (RESEARCH && memcmp(st, last, sizeof st)) Log("SS: my panel row %d item %d character index %d fighter %d decided %d",
+                                             st[0] & 0xff, (st[0] >> 8) & 0xff, st[1], st[3], (uint32_t)st[0] >> 24);
+        if (SsSeasonRow()) {
+            if (!g_bp.has(g_ssSeason, st[3])) g_ssSeason = 0;  // this character never had that season
+            if (f == 0 || g_ssSeason != lastSeason || g_ssRemoteSeason != lastRemote || f % 30 == 0) SsShowSeasons(obj);
+        }
+        const uint16_t season = SsSeasonRow() ? (uint16_t)(g_ssSeason + 1) : 0;
+        if (memcmp(st, last, sizeof st) || season != lastSeason + 1 || f % 30 == 0) {
+            g_steamLink.send(opp, {PEER_MAGIC, PEER_VERSION, PEER_SS_STATE, season, st[0], st[1], st[2], st[3]});
+            memcpy(last, st, sizeof st);
+        }
+        lastSeason = g_ssSeason; lastRemote = g_ssRemoteSeason;
+        PeerMsg m; uint64_t from;
+        while (g_steamLink.recv(&m, &from)) {
+            if (from != opp || m.magic != PEER_MAGIC) continue;
+            if (m.type == PEER_SS_STATE && !g_ssHaveRemote) Log("SS: first opponent state (row %d, character index %d, fighter %d)", m.a & 0xff, m.b, m.d);
+            if (m.type == PEER_SS_STATE && m.flags && (int)m.flags - 1 != g_ssRemoteSeason && SsSeasonRow()) {
+                g_ssRemoteSeason = m.flags - 1;
+                Log("SS: opponent's moveset -> %s", g_bp.name(g_ssRemoteSeason));
+            }
+            if (m.type == PEER_SS_STATE && m.b >= -1 && m.b < 128) { g_ssRemote[0] = m.a; g_ssRemote[1] = m.b; g_ssRemote[2] = m.c; g_ssRemote[3] = m.d; g_ssHaveRemote = true; }
+            if (m.type == PEER_SS_FINAL) { peerFinal = true; fin = m; if (m.a) obj[0x670] = 1; }  // their cancel ends ours
+        }
+        if (f > 60 * 120) obj[0x670] = 1;  // 2 min: give up, same characters
+        g_ssFrame = f;
+        g_waitFrames(ctx, 1, 0, 0);
+        if (BattleEnding(self)) {  // destroy the overlay where it stands: its destructor closes movie and coroutine
+            Log("SS: battle is ending (opponent left?) -> panels closed");
+            g_ssObj = NULL;
+            g_ssFree((uint8_t*)self + 0x50, obj);
+            return false;
+        }
+    }
+    bool cancelled = obj[0x670] != 0;
+    g_ssObj = NULL;
+    g_ssFree((uint8_t*)self + 0x50, obj);
+    const SlotSnap mine = Snap(me);
+    g_steamLink.send(opp, {PEER_MAGIC, PEER_VERSION, PEER_SS_FINAL, 0, cancelled, mine.fighter, mine.costume, mine.custom});
+    for (int f = 0; !peerFinal && f < 60 * 10 && !BattleEnding(self); ++f) {
+        PeerMsg m; uint64_t from;
+        while (g_steamLink.recv(&m, &from))
+            if (from == opp && m.magic == PEER_MAGIC && m.type == PEER_SS_FINAL) { peerFinal = true; fin = m; }
+        if (!peerFinal) g_waitFrames(ctx, 1, 0, 0);
+    }
+    const bool bad = peerFinal && !fin.a && (uint32_t)fin.b >= 0x4b;  // 0x4b: char select's own id bound
+    if (cancelled || !peerFinal || fin.a || bad) {
+        Log("SS: %s -> same characters", !peerFinal ? "no answer from the opponent" : bad ? "opponent sent an unknown character" : "cancelled");
+        Put(me, me0); Put(them, them0);
+        return false;
+    }
+    Put(me, {mine.fighter, mine.costume, mine.custom, me0.side});  // sides stay as the match made them
+    Put(them, {fin.b, fin.c, fin.d, them0.side});
+    Log("SS: picks me fighter %d costume %d, opponent fighter %d costume %d", mine.fighter, mine.costume, fin.b, fin.c);
+    if (SsSeasonRow()) g_bp.set(g_ssSeason);  // t7backport sends it to the opponent's at the reload
+    return true;
+}
+
+static bool InstallSimpleSelect() {
+    uint8_t *mk = Sig("E8 ? ? ? ? 49 89 86 B8 00 00 00 C6 80 41 06 00 00 01"),
+            *fr = Sig("E8 ? ? ? ? 41 80 BE AD 00 00 00 00"),
+            *sd = Sig("E8 ? ? ? ? FF C6 48 83 C7 08 48 81 C5 78 03 00 00"),
+            *ap = Sig("E8 ? ? ? ? EB 08 48 8B CB E8 ? ? ? ? 48 8B 0D ? ? ? ?"),
+            *mi = Sig("E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 85 C9 74 05 E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 85 C9 74 07"),
+            *pd = Sig("E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 8D 55 20 45 8B C6"),
+            *ad = Sig("E8 ? ? ? ? 48 8B 4B 20 33 D2 41 B1 01 C7 43 2C FF FF FF FF"),
+            *se = Sig("E8 ? ? ? ? 48 8B 53 20 48 8B CB 48 63 F8 E8 ? ? ? ? 83 7B 30 00"),
+            *tk = Sig("E8 ? ? ? ? 48 89 07 48 8D 7F 08 C6 40 2E 01"),
+            *tm = Sig("48 8B 0D ? ? ? ? 48 85 C9 0F 84 ? ? ? ? E8 ? ? ? ? 84 C0 0F 84 ? ? ? ? 8B 8F 0C 02 00 00");
+    if (!mk || !fr || !sd || !ap || !mi || !pd || pd[0x13] != 0xE8 || !ad || !se || !tk || !tm || !g_retrySlot2) {
+        Log("[-] Simple Select signatures: %d%d%d%d%d%d%d%d%d", !!mk, !!fr, !!sd, !!ap, !!mi, !!pd, !!ad, !!se, !!g_retrySlot2 && !!tk && !!tm);
+        return false;
+    }
+    // slot accessors called by the apply function, told apart by their bodies (lookup; fighter +0x10/+0xc0a4;
+    // fighter +0x14; side +0x68)
+    uint8_t* fn = Rel32(ap + 1);
+    uint8_t *lookup = NULL, *f1 = NULL, *f2 = NULL, *side = NULL;
+    for (uint8_t* p = fn; p < fn + 0x130; ++p) {
+        if (*p != 0xE8) continue;
+        uint8_t* t = Rel32(p + 1);
+        if (t < g_text || t + 16 > g_text + g_textSize) continue;  // a stray E8 byte inside another instruction
+        if (!memcmp(t, "\x48\x8B\x01\x4C\x8B\x41\x08", 7)) lookup = t;
+        else if (!memcmp(t, "\x89\x51\x10\x89\x91\xA4\xC0\x00\x00\xC3", 10)) f1 = t;
+        else if (!memcmp(t, "\x89\x51\x14\xC3", 4)) f2 = t;
+        else if (!memcmp(t, "\x8B\xC2\x89\x51\x68", 5)) side = t;
+    }
+    if (!lookup || !f1 || !f2 || !side || memcmp(fn + 0x1a, "\x48\x8B\x3D", 3)) {
+        Log("[-] Simple Select: slot accessors not found (%d%d%d%d)", !!lookup, !!f1, !!f2, !!side);
+        return false;
+    }
+    uint8_t* side0 = Rel32(sd + 1);
+    g_slot = (Slot_t)lookup; g_slotMgr = (void**)Rel32(fn + 0x1d);
+    g_setFighter = (SlotSet_t)f1; g_setFighter2 = (SlotSet_t)f2; g_setSide = (SlotSet_t)side;
+    g_padHeld = (Pad_t)Rel32(pd + 1); g_padPressed = (Pad_t)Rel32(pd + 0x14);
+    int pads = 0;  // the per-side update's own pad reads (2 held + 2 pressed)
+    for (uint8_t* p = side0; p < side0 + 0xe00 && !(p[0] == 0xCC && p[1] == 0xCC); ++p) {
+        if (*p != 0xE8) continue;
+        uint8_t* t = Rel32(p + 1);
+        if (t == (uint8_t*)g_padHeld) { PatchCall(p, (void*)&HookPadHeld); ++pads; p += 4; }
+        else if (t == (uint8_t*)g_padPressed) { PatchCall(p, (void*)&HookPadPressed); ++pads; p += 4; }
+    }
+    if (pads != 4) { Log("[-] Simple Select: %d pad reads (want 4)", pads); return false; }
+    g_ssTask = (SsTask_t)Rel32(tk + 1);
+    // Moveset row helpers: the per-side update's Decide test right before the countdown check, and the raw text
+    // setter (as t7backport's name tag finds it). Missing -> the row stays "Controller Settings".
+    uint8_t* tx = Sig("4E 8B 84 E3 C8 00 00 00 E8");
+    if (tm[-9] == 0xE8 && !memcmp(tm - 4, "\x84\xC0\x75", 3)) g_isDecide = (PadTest_t)Rel32(tm - 8);
+    if (tx) g_rawText = (RawText_t)Rel32(tx + 9);
+    if (!g_isDecide || !g_rawText) Log("[-] Simple Select: moveset row off (%d%d)", !!g_isDecide, !!g_rawText);
+    g_ssTimer = (void**)Rel32(tm + 3);
+    if (tm < side0 || tm > side0 + 0xe00) {
+        Log("[-] Simple Select: countdown check not inside the per-side update");
+        return false;
+    }
+    g_ssMake = (SsMake_t)Rel32(mk + 1); g_ssFree = (SsFree_t)Rel32(fr + 1);
+    g_ssOrigSide = (SsSide_t)PatchCall(sd, (void*)&HookSsSide);
+    g_ssOrigApply = (SsVoid_t)PatchCall(ap, (void*)&HookSsApply);
+    g_ssOrigMirror = (SsVoid_t)PatchCall(mi, (void*)&HookSsMirror);
+    g_menuAdd = (MenuAdd_t)PatchCall(ad, (void*)&HookMenuAdd);
+    g_menuSel = (MenuSel_t)PatchCall(se, (void*)&HookMenuSel);
+    return g_ssOrigSide && g_ssOrigApply && g_ssOrigMirror && g_menuAdd && g_menuSel;
+}
+
+// Meters of Akuma, Eliza and Geese (one HUD movie each). The character-change branch shows/hides them (0x3fb1a0) before
+// the reload; online that reads the fighter from the player buffers, which still hold the previous character, so the old
+// meter is marked shown. The per-frame update (0x4c7400 for Geese) then shows the new character's but never hides one
+// that is marked shown: two meters. The buffers are current once the reset returns, so ask again there.
+static void (*g_refreshMeters)();
+static bool ResolveMeters() {
+    g_refreshMeters = (void (*)())Sig("48 83 EC 28 48 8B 0D ? ? ? ? 48 85 C9 74 05 E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 85 C9 74 05 "
+                                      "E8 ? ? ? ? 48 8B 0D ? ? ? ? 48 85 C9 74 09 48 83 C4 28 E9");
+    return g_refreshMeters != NULL;
+}
+
 template <int N>
 static uint64_t Wrap(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     if (RESEARCH) Log("NATIVE> %s enter", g_sites[N].name);
-    if (N == SITE_REVENGE || N == SITE_PLAY_MATCH) g_fastArmed = false;
-    if (N == SITE_REVENGE) g_rematchAccepted = g_sessionIdle = false;
+    if (N == SITE_REVENGE || N == SITE_PLAY_MATCH) g_fastArmed = g_syncArmed = false;
+    if (N == SITE_REVENGE) { g_rematchAccepted = g_sessionIdle = g_ssPicked = g_fastStarted = false; g_selFrame = 0; }
     if (N == SITE_PLAY_MATCH && g_inplaceReady) PeerDrain(g_steamLink);  // messages from an earlier match are stale
     uint64_t r = g_sites[N].orig(a, b, c, d);
     if (RESEARCH) Log("NATIVE< %s -> %u", g_sites[N].name, N == SITE_PLAY_MATCH ? (uint32_t)r : (uint32_t)(uint8_t)r);
     if (N == SITE_REVENGE && g_inplaceReady && g_inplace && g_rematchAccepted && !(uint8_t)r) {
         uint64_t opp = OpponentSteamId();
         g_status = "Checking opponent's mod";
-        if (!opp || !PeerHandshake(g_steamLink, b, opp, PEER_WAIT_FRAMES)) {
+        uint16_t theirFlags = 0;
+        if (!opp || !PeerHandshake(g_steamLink, b, opp, PEER_WAIT_FRAMES, g_ssPicked ? PEER_WANT_SS : 0, &theirFlags)) {
             Log("PEER: no answer from opponent's mod (id %llu) -> normal rematch", (unsigned long long)opp);
             g_status = "Opponent has no mod: normal rematch";
             return r;
@@ -535,16 +1057,29 @@ static uint64_t Wrap(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
         Log("PEER: opponent's mod answered -> in-place rematch");
         g_fastOpp = opp;
         g_fastArmed = g_origCheckBattle != NULL;
+        g_syncArmed = g_origStartSync != NULL;
         Log("EXPERIMENT: rematch accepted -> waiting for session handshake");
         g_status = "Waiting for session handshake";
         int f = 0;
-        while (!g_sessionIdle && f < SESSION_WAIT_FRAMES) { g_waitFrames(b, 1, 0, 0); ++f; }
+        while (!g_sessionIdle && f < SESSION_WAIT_FRAMES && !BattleEnding(a)) { g_waitFrames(b, 1, 0, 0); ++f; }
         if (!g_sessionIdle) {
             Log("EXPERIMENT: no session handshake after %d frames -> normal teardown", f);
             g_status = "Handshake timeout: normal rematch";
+            g_fastStarted = false;
             return r;
         }
         Log("EXPERIMENT: session idle after %d frames -> network_setup", f);
+        bool newChars = false;
+        if (g_ssReady && (g_ssPicked || (theirFlags & PEER_WANT_SS))) {
+            g_status = "Simple Select";
+            newChars = RunSimpleSelect(a, b, opp);
+        }
+        if (BattleEnding(a)) {  // nothing to restart: the match loop sees the same flags and tears the battle down
+            Log("EXPERIMENT: battle is ending -> normal teardown");
+            g_status = "Opponent left";
+            g_fastArmed = g_fastStarted = false;
+            return r;
+        }
         g_status = "Syncing with opponent";
         g_reusedRttMs = UINT32_MAX;
         g_reuseRtt = true;
@@ -553,7 +1088,28 @@ static uint64_t Wrap(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
         if (g_reusedRttMs != UINT32_MAX) Log("FAST: ping reused (%u ms estimate), no re-measure", g_reusedRttMs);
         Log("EXPERIMENT: network_setup done -> offline retry reset");
         g_status = "Restarting in place";
+        // Character-change branch (+0xac), offline VS code: fighter[0] = first slot, fighter[1] = second slot. Online
+        // the fighters go by screen side (as MatchedAsClient writes them): the left player's slot first. Its
+        // offline-only setup writes (KEEP) are skipped so side, mirror, flags, stage and battle seed stay the match's.
+        const uint8_t ac = newChars;
+        const bool right = newChars && *(int32_t*)(g_slot(*g_slotMgr, 1) + 0x68) == 1;
+        const uint8_t first = right ? 3 : 1, second = right ? 1 : 3;
+        WriteCode((uint8_t*)g_retryReset + 46, &ac, 1);
+        g_matchTick = GetTickCount();  // the reset reloads the movesets: t7backport must still see a fresh online match
+        if (newChars) {
+            static const uint8_t nop[6] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+            WriteCode(g_retrySlot2 - 0x10, &first, 1); WriteCode(g_retrySlot2 + 1, &second, 1);
+            for (auto& k : KEEP) WriteCode(g_retrySlot2 + k.off, k.len == 6 ? nop : nop + 1, k.len);
+            Log("SS: reload fighters by side (this player on the %s), match settings kept", right ? "right" : "left");
+        }
         r = g_retryReset(a, b, c, d);
+        if (newChars) {
+            const uint8_t one = 1, two = 2, zero = 0;
+            WriteCode(g_retrySlot2 - 0x10, &one, 1); WriteCode(g_retrySlot2 + 1, &two, 1);
+            for (int i = 0; i < 6; ++i) WriteCode(g_retrySlot2 + KEEP[i].off, g_keepOrig[i], KEEP[i].len);
+            WriteCode((uint8_t*)g_retryReset + 46, &zero, 1);
+            if (g_refreshMeters && !BattleEnding(a)) g_refreshMeters();
+        }
         Log("EXPERIMENT: retry reset -> %u (match loop replays in place)", (uint32_t)(uint8_t)r);
         uint8_t* mb = *g_msgbox;
         bool open = mb && *(void**)(mb + 0x58);
@@ -686,8 +1242,7 @@ static void InstallUEProbe(PIMAGE_SECTION_HEADER rdata) {
 #endif
 
 // ---------- ImGui overlay (F7) ----------
-// Hooks IDXGISwapChain::Present/ResizeBuffers through the vtable shared by every swap chain dxgi creates
-// (read from a throwaway device), so no detour library. Toggle persists as rematch_inplace.on.
+// Drawn from a patch at the engine's own Present call site (InstallOverlay). The toggle is saved in rematch_mod.ini.
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 typedef HRESULT (STDMETHODCALLTYPE *Present_t)(IDXGISwapChain*, UINT, UINT);
 static IDXGISwapChain* g_sc;           // the one swap chain the overlay draws on (first game window presented)
@@ -696,6 +1251,7 @@ static ID3D11DeviceContext* g_ctx;
 static ID3D11RenderTargetView* g_rtv;
 static WNDPROC g_origWndProc;
 static volatile bool g_menu;
+static volatile bool g_overlayOn = true;  // [Overlay] Enabled, switched live by the Mods page
 static DWORD g_hintUntil;
 static volatile bool g_overlayReady;  // set only after ImGui is fully initialized
 static bool g_overlayFailed;
@@ -704,7 +1260,7 @@ static SRWLOCK g_overlayLock = SRWLOCK_INIT;
 static const char* volatile g_overlayStep = "none";  // breadcrumb for the crash log
 
 static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_KEYDOWN && wp == VK_F7 && !(lp & (1 << 30))) g_menu = !g_menu;
+    if (msg == WM_KEYDOWN && wp == VK_F7 && g_overlayOn && !(lp & (1 << 30))) g_menu = !g_menu;
     if (g_menu && ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp)) return 1;
     return CallWindowProcW(g_origWndProc, h, msg, wp, lp);
 }
@@ -712,7 +1268,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static void SetInplace(bool on) {
     g_inplace = on;
     IniWrite("Rematch", "Seamless", on);
-    Log("[*] Seamless rematch %s (overlay)", on ? "ON" : "off");
+    Log("[*] Seamless rematch %s", on ? "ON" : "off");
 }
 
 static void DrawOverlay() {
@@ -728,7 +1284,7 @@ static void DrawOverlay() {
             bool on = g_inplace;
             if (ImGui::Checkbox("Seamless online rematch", &on)) SetInplace(on);
             ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Both players need this mod with this ON.");
-            ImGui::TextUnformatted("Opponent without the mod: turn it OFF, or the rematch desyncs.");
+            ImGui::TextUnformatted("Opponent without the mod: the normal rematch runs.");
             ImGui::Separator();
             ImGui::Text("Status: %s", g_status);
             if (g_lastRematchMs) ImGui::Text("Last rematch: %.1f s from accept to fight", g_lastRematchMs / 1000.0f);
@@ -797,16 +1353,16 @@ static void DrawFrame(IDXGISwapChain* sc) {
         g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtv, oldDsv);
-         for (auto* v : oldRtv) if (v) v->Release();
-         if (oldDsv) oldDsv->Release();
+        for (auto* v : oldRtv) if (v) v->Release();
+        if (oldDsv) oldDsv->Release();
         g_rtv->Release();
         g_rtv = nullptr;
-     }
+    }
     g_overlayStep = "present";
 }
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    if (!(flags & DXGI_PRESENT_TEST) && TryAcquireSRWLockExclusive(&g_overlayLock)) {
+    if (g_overlayOn && !(flags & DXGI_PRESENT_TEST) && TryAcquireSRWLockExclusive(&g_overlayLock)) {
         DrawFrame(sc);
         ReleaseSRWLockExclusive(&g_overlayLock);
     }
@@ -831,6 +1387,24 @@ static void InstallOverlay() {
     memcpy(patch + 1, &rel, 4);
     WriteCode(site, patch, sizeof patch);
     Log("[+] Overlay hooked via engine Present call site (+0x%x)", (unsigned)(site - g_base));
+}
+
+// ---------- Main Menu > Options > Mods ----------
+#define MODMENU_PATCH PatchCall
+#include "modmenu.h"
+extern "C" __declspec(dllexport) const ModRow* T7MM_Rows(int* n) {
+    static const ModRow rows[] = {
+        {"Seamless Rematch", "Online rematches start right away, without going back through the loading screens. Both players need the mod with this on.",
+         [] { return g_inplaceReady ? (int)g_inplace : -1; }, SetInplace},
+        {"Simple Select on Rematch", "Adds Simple Select to the online rematch menu, to change character without leaving. Needs Seamless Rematch.",
+         [] { return g_ssReady ? (int)g_ssEnabled : -1; }, [](bool on) { g_ssEnabled = on; IniWrite("Rematch", "SimpleSelect", on); }},
+        {"Skip Boot Screens", "Goes straight to the main menu when the game starts. Applies from the next start.",
+         [] { return IniRead("Boot", "SkipToMenu", 1); }, [](bool on) { IniWrite("Boot", "SkipToMenu", on); }},
+        {"F7 Overlay", "The mod's status window, opened with F7. If it was off when the game started, turning it on needs a restart.",
+         [] { return (int)g_overlayOn; }, [](bool on) { g_overlayOn = on; if (!on) g_menu = false; IniWrite("Overlay", "Enabled", on); }},
+    };
+    *n = sizeof rows / sizeof *rows;
+    return rows;
 }
 
 // ---------- startup ----------
@@ -866,6 +1440,8 @@ static DWORD WINAPI PatchThread(LPVOID) {
 
     bool seamless, overlay;
     LoadConfig(&seamless, &overlay);
+    Log(FixHudPortraits() ? "[+] Rematch portraits fixed (HUD side index)" : "[-] HUD portrait signature not found; portraits may swap after a rematch");
+    if (IniRead("Boot", "SkipToMenu", 1)) Log(HookBoot() ? "[+] Boot goes straight to the main menu" : "[-] boot signature not found; boot unchanged");
     {
         for (size_t i = 0; i < sizeof g_sites / sizeof *g_sites; ++i) {
             g_sites[i].at = Sig(g_sites[i].sig);
@@ -874,7 +1450,14 @@ static DWORD WINAPI PatchThread(LPVOID) {
         }
         g_inplaceReady = g_sites[SITE_REVENGE].orig && BuildRetryThunk();
         if (g_inplaceReady && !HookCheckBattleStart()) Log("[-] battle-start signature not found; rematch uses the lobby wait");
+        if (g_inplaceReady && !HookFastConnect()) Log("[-] fast connect incomplete; the rest uses the game's own waits");
         if (g_inplaceReady && !HookRttReuse()) Log("[-] ping signatures not found; rematch re-measures ping");
+        g_ssEnabled = IniRead("Rematch", "SimpleSelect", 1);
+        g_ssReady = g_inplaceReady && InstallSimpleSelect();
+        if (g_ssReady && !ResolveMeters()) Log("[-] character meter signature not found; an old meter may stay after Simple Select");
+        Log(g_ssReady ? "[+] Simple Select in the online rematch dialog%s" : "[-] Simple Select signatures not found; rematch dialog unchanged%s",
+            g_ssReady && !g_ssEnabled ? " (off in rematch_mod.ini)" : "");
+        g_ssEnabled = g_ssEnabled && g_ssReady;
         g_inplace = g_inplaceReady && seamless;
         if (!g_inplaceReady) Log("[-] seamless rematch anchors mismatch; feature unavailable");
         Log("[+] Seamless rematch %s", g_inplace ? "ON" : "off");
@@ -882,9 +1465,11 @@ static DWORD WINAPI PatchThread(LPVOID) {
         InstallUEProbe(rdata);
 #endif
         g_crashStep = &g_overlayStep;
+        g_overlayOn = overlay;
         if (overlay) InstallOverlay();
         else Log("[*] Overlay disabled in rematch_mod.ini; seamless rematch follows its Seamless setting");
     }
+    InstallModMenu();
     return 0;
 }
 
